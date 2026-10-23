@@ -1,6 +1,8 @@
 # epub_verify.py 运行依赖（装入 mineru 同一个 venv）
 pymupdf>=1.24
 Pillow>=10
+# Source grammar offsets; Pandoc remains the packaging dialect authority.
+markdown-it-py>=4.2,<5
 
 # ---- transformers 后端另需（ollama 后端不需要）----
 # torch>=2.5            # 按你的 CUDA 版本从 pytorch.org 选装
