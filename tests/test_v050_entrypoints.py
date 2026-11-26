@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import gui
 from engine.v050 import __main__ as cli
+from tests.test_v061_entrypoints import configuration
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -24,12 +25,12 @@ class EntryPointTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {'engine.nous_vision': None}):
             folder = Path(tmp) / 'parsed book'
             folder.mkdir()
-            command = gui.build_command(input_folder=str(folder), title='My Book')
-            self.assertEqual(command[1:3], ['-m', 'engine.v050'])
+            command = gui.build_command(input_folder=str(folder), title='My Book', review='offline')
+            self.assertEqual(command[1:5], ['-m', 'engine', '--engine', 'v060'])
             self.assertEqual(command[command.index('--review') + 1], 'offline')
             self.assertNotIn('--max-calls', command)
             self.assertEqual(command[command.index('--title') + 1], 'My Book')
-            self.assertFalse((Path(tmp) / 'parsed book-v050').exists())
+            self.assertFalse((Path(tmp) / 'parsed book-v060').exists())
 
     def test_pdf_inside_parser_input_does_not_put_default_output_inside_source(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -39,17 +40,19 @@ class EntryPointTests(unittest.TestCase):
             pdf.write_bytes(b'not-read-by-launcher')
             command = gui.build_command(input_folder=str(folder), pdf=str(pdf))
             output = Path(command[command.index('--outdir') + 1])
-            self.assertEqual(output, Path(tmp) / 'parsed-v050')
+            self.assertEqual(output, Path(tmp) / 'parsed-v060')
             with self.assertRaises(ValueError):
                 gui.build_command(input_folder=str(folder), outdir=str(folder / 'output'))
 
     def test_gui_external_review_requires_both_positive_integer_budgets(self):
         with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / 'review-config.json'
+            configuration(config, provider='nous', enabled=True, max_calls=4, output_token_budget=8192)
             for calls, tokens in [(0, 8192), (4, 0), (-1, 8192), (1.5, 8192), (True, 8192)]:
                 with self.subTest(calls=calls, tokens=tokens), self.assertRaises(ValueError):
-                    gui.build_command(input_folder=tmp, review='nous', max_calls=calls, output_token_budget=tokens)
+                    gui.build_command(input_folder=tmp, review='nous', max_calls=calls, output_token_budget=tokens, review_config=str(config))
             command = gui.build_command(input_folder=tmp, review='nous', max_calls=4,
-                                        output_token_budget=8192, input_token_estimate_budget=40000)
+                                        output_token_budget=8192, input_token_estimate_budget=40000, review_config=str(config))
             for key, value in [('--max-calls', '4'), ('--output-token-budget', '8192'),
                                ('--input-token-estimate-budget', '40000')]:
                 self.assertEqual(command[command.index(key) + 1], value)
@@ -111,19 +114,19 @@ class EntryPointTests(unittest.TestCase):
             pdf.write_bytes(b'not-read-in-dry-run')
             result = subprocess.run([SHELL, '-NoProfile', '-File', str(REPO / 'scripts/pdf-to-epub.ps1'),
                                      '-InputFolder', str(folder), '-Pdf', str(pdf), '-Title', 'Two Words',
-                                     '-ReviewPage', '2', '-ReviewBoundary', '7', '-DryRun'],
+                                     '-ReviewPage', '2', '-ReviewBoundary', '7', '-Review', 'offline', '-DryRun'],
                                     capture_output=True, encoding='utf-8', errors='replace', timeout=30,
                                     env={k: v for k, v in os.environ.items() if k != 'PDF2EPUB_ENGINE'})
             self.assertEqual(result.returncode, 0, result.stderr)
             command = json.loads(result.stdout.lstrip('\ufeff'))['arguments']
-            self.assertEqual(command[:2], ['-m', 'engine.v050'])
+            self.assertEqual(command[:4], ['-m', 'engine', '--engine', 'v060'])
             self.assertEqual(command[command.index('--title') + 1], 'Two Words')
             self.assertEqual(command[command.index('--review') + 1], 'offline')
             self.assertEqual(command[command.index('--review-page') + 1], '2')
             self.assertEqual(command[command.index('--review-boundary') + 1], '7')
-            self.assertEqual(Path(command[command.index('--outdir') + 1]), Path(tmp) / 'parsed book-v050')
+            self.assertEqual(Path(command[command.index('--outdir') + 1]), Path(tmp) / 'parsed book-v060')
             self.assertNotIn('--author', command)  # Empty native PowerShell arguments are lossy on Windows 5.
-            self.assertFalse((Path(tmp) / 'parsed book-v050').exists())
+            self.assertFalse((Path(tmp) / 'parsed book-v060').exists())
 
     @unittest.skipUnless(SHELL, 'PowerShell unavailable')
     def test_powershell_rejects_unbudgeted_external_review_even_for_dry_run(self):

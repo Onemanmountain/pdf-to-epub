@@ -148,6 +148,12 @@ def render_book(document, prepared):
             notes.append((row, text))
             continue
         text = _note_text(block)
+        folio=prepared.get('embedded_folios',{}).get(sid)
+        if (folio and role=='body' and before['text'].endswith(folio['literal_suffix'])
+                and block['text'].endswith(folio['literal_suffix'])
+                and text.rstrip().endswith(folio['printed_label'])):
+            text=text.rstrip()[:-len(folio['printed_label'])].rstrip()
+            row['embedded_printed_folio']=folio
         if role == "heading":
             level = block.get("level") or 1
             if type(level) is not int or not 1 <= level <= 6:
@@ -160,6 +166,8 @@ def render_book(document, prepared):
                 title = prefix_text + ' ' + title
             text = "#" * level + " " + inline(title) + " {#src-" + sid[:20] + "}"
             navigation.append(dict(source_id=sid, level=level, text=title, page=block["page"]))
+        elif role == 'inset_title':
+            text='**'+inline(text)+'**'
         elif role == 'table' and text.lstrip().startswith('<table'):
             validator = _Table()
             validator.feed(text)

@@ -381,6 +381,21 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(len(result["expansion_proposals"]), 1)
         self.assertFalse(result["expansion_proposals"][0]["executed"])
 
+    def test_local_queue_spends_remaining_budget_on_low_tasks_and_replays(self):
+        self.prepared['issues'].insert(0, dict(issue_id='later', kind='paragraph_boundary', page=2,
+            source_ids=['s1', 's2'], severity='low', reason='Check the printed paragraph boundary'))
+        callback = Mock(side_effect=self.unchanged)
+        first = self.run_review(callback, local_queue=True, max_calls=1)
+        self.assertEqual(callback.call_count, 1)
+        self.assertEqual(first['tasks'][0]['issue_ids'], ['i0'])
+        self.assertEqual(first['pending'][0]['status'], 'budget_exhausted')
+        second = self.run_review(callback, local_queue=True, max_calls=2)
+        self.assertEqual(second['stats']['new_calls'], 1)
+        self.assertEqual(second['pending'], [])
+        third = self.run_review(callback, local_queue=True, max_calls=2)
+        self.assertEqual(third['stats']['new_calls'], 0)
+        self.assertEqual(third['stats']['reviewed_units'], 2)
+
     def test_low_priority_issues_are_reported_without_requests(self):
         self.prepared["issues"][0]["severity"] = "low"
         callback = Mock(side_effect=self.unchanged)

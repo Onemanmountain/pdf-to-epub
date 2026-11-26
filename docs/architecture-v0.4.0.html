@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>pdf-to-epub v0.4.0 · 架构与模型用量</title>
+<style>
+:root{color-scheme:dark;--bg:#020617;--panel:#0f172a;--line:#263449;--muted:#a4b2c6;--cyan:#22d3ee;--green:#34d399;--amber:#fbbf24;--violet:#a78bfa;--rose:#fb7185}
+*{box-sizing:border-box}body{margin:0;padding:34px 24px 48px;background:var(--bg);color:#e2e8f0;font-family:"JetBrains Mono","Cascadia Code","Microsoft YaHei",monospace;font-size:14px;line-height:1.7}.container{max-width:1200px;margin:auto}h1,h2,h3,p{margin:0}h1{font-size:26px;letter-spacing:-.7px;color:#fff}h2{font-size:20px;color:#fff}h3{font-size:16px;color:#fff}a{color:var(--cyan);text-underline-offset:4px}button{font:inherit}header{margin-bottom:26px}.eyebrow{color:var(--cyan);font-size:12px;letter-spacing:2px;margin-bottom:9px}.heading{display:flex;align-items:center;gap:13px}.dot{height:11px;width:11px;border-radius:50%;background:var(--cyan);box-shadow:0 0 18px #22d3ee66;flex-shrink:0}.subtitle{color:var(--muted);margin-top:8px}.meta{display:flex;gap:8px;flex-wrap:wrap;margin-top:17px}.pill{font-size:11px;border:1px solid var(--line);border-radius:30px;padding:4px 11px;color:#cbd5e1}.pill.ok{color:var(--green);border-color:#155e50}.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:13px;margin:24px 0}.metric,.card{background:#0f172a99;border:1px solid var(--line);border-radius:12px;padding:20px}.metric .label{font-size:12px;color:var(--muted)}.metric strong{display:block;font-size:25px;color:var(--cyan);margin:7px 0 3px;font-weight:600}.metric .note{font-size:11px;color:var(--muted)}.intro{color:#cbd5e1;border-left:3px solid var(--amber);padding:3px 0 3px 15px;margin:20px 0 26px;font-size:13px}.toolbar{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;margin:27px 0 13px}.legend{display:flex;gap:15px;flex-wrap:wrap;font-size:12px;color:var(--muted)}.legend b{display:inline-block;width:8px;height:8px;margin-right:6px;border-radius:50%}.controls{display:flex;gap:7px}button{cursor:pointer;border:1px solid #334155;background:#0f172a;color:#cbd5e1;padding:7px 12px;border-radius:6px;font-size:12px}button[aria-pressed=true]{color:var(--cyan);border-color:var(--cyan);background:#08334466}button:focus-visible,a:focus-visible{outline:2px solid var(--amber);outline-offset:4px}
+.diagram{border:1px solid var(--line);border-radius:16px;padding:22px;background-color:#0b1220;background-image:linear-gradient(#1e293b44 1px,transparent 1px),linear-gradient(90deg,#1e293b44 1px,transparent 1px);background-size:40px 40px}.diagram-head{display:flex;justify-content:space-between;gap:15px;margin-bottom:21px;font-size:12px;color:var(--muted)}.diagram-head strong{color:var(--amber);font-weight:500}.lanes{display:grid;grid-template-columns:minmax(0,1.9fr) minmax(265px,1fr);gap:31px}.flow{display:flex;flex-direction:column;gap:30px}.step{border:1px solid #155e75;border-left:3px solid var(--cyan);background:#082d3cdd;border-radius:9px;position:relative;padding:17px 19px;transition:opacity .2s}.step:not(:last-child):after{content:"↓";position:absolute;bottom:-28px;left:50%;font-size:21px;line-height:25px;color:#71859f}.step.model{border-color:#71551d;border-left-color:var(--amber);background:#2b230fef}.step.output{border-color:#17634f;border-left-color:var(--green);background:#082e26ee}.step .top{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:6px}.num{color:var(--muted);font-size:11px;margin-right:9px}.tag{flex-shrink:0;font-size:10px;letter-spacing:.5px;border:1px solid currentColor;padding:1px 7px;border-radius:4px;color:var(--cyan)}.model .tag{color:var(--amber)}.output .tag{color:var(--green)}.step p{font-size:13px;color:#c5cfdd}.step code{display:block;margin-top:8px;font-size:11px;color:#8b9bb0;overflow-wrap:anywhere}.rail{display:flex;flex-direction:column;gap:18px}.rail .card{background:#0f172aee;padding:19px}.rail p,.rail li{font-size:12px;color:var(--muted)}.rail h3{margin-bottom:9px}.rail ul{margin:9px 0 0;padding-left:18px}.rail li{margin:6px 0}.hub{border-color:#71551d}.hub h3{color:var(--amber)}.hub .model-name{color:#f8fafc;font-size:17px;margin:14px 0 4px}.proof{border-color:#514070}.proof h3{color:var(--violet)}.warning{border-color:#713646}.warning h3{color:var(--rose)}.connector{color:var(--amber);font-size:12px;margin:8px 0;border-top:1px dashed #71551d;padding-top:10px}.call-list{display:flex;gap:6px;flex-wrap:wrap;margin-top:14px}.call-list span{font-size:11px;padding:3px 7px;background:#fbbf2410;border:1px solid #71551d;border-radius:4px;color:#e9c976}.models-only .step.local{opacity:.38}.section{margin-top:34px}.section-head{display:flex;justify-content:space-between;gap:15px;align-items:end;margin-bottom:15px}.caption{color:var(--muted);font-size:12px;margin-top:7px}.table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:12px}table{width:100%;border-collapse:collapse;background:#0f172a88;white-space:nowrap}th,td{text-align:right;padding:12px 18px;border-bottom:1px solid #263449;font-size:12px;font-variant-numeric:tabular-nums}th{color:#9caec5;font-weight:500;background:#111d30}th:first-child,td:first-child{text-align:left}tr:last-child td{border-bottom:none}tfoot td{color:var(--cyan);font-weight:600;background:#102235}.bar-cell{width:21%}.bar{height:5px;background:#1e293b;border-radius:4px}.bar span{display:block;height:100%;background:var(--amber);border-radius:4px}.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:17px}.grid3 p{font-size:12px;color:var(--muted);margin-top:9px}.grid3 h3{font-size:14px}.estimate{display:grid;grid-template-columns:1fr 1fr;gap:16px}.estimate ul{padding-left:19px;color:var(--muted);font-size:13px}.estimate li{margin:7px 0}.estimate .big{color:var(--cyan);font-size:29px;font-weight:600;display:block;margin:12px 0}.fine{font-size:11px;color:var(--muted);margin-top:12px}.sources{display:flex;gap:15px;flex-wrap:wrap;margin-top:17px;font-size:12px}footer{border-top:1px solid var(--line);margin-top:33px;padding-top:17px;color:#7f91a8;font-size:11px}.sr-only{position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}
+@media(max-width:800px){body{padding:23px 14px}.metrics{grid-template-columns:repeat(2,1fr)}.lanes{grid-template-columns:1fr}.rail{display:grid;grid-template-columns:1fr 1fr}.rail .wide{grid-column:1/-1}.diagram{padding:15px}.grid3{grid-template-columns:1fr}.estimate{grid-template-columns:1fr}h1{font-size:22px}.step .top{align-items:flex-start}.step h3{font-size:14px}.metric strong{font-size:22px}}
+@media(max-width:480px){.rail{display:flex}.diagram-head{flex-direction:column;gap:4px}.metric{padding:13px}.metric strong{font-size:20px}.metric .label{font-size:11px}.step{padding:14px}.step .top{display:block}.tag{display:inline-block;margin-top:7px}}
+@media print{body{background:white;color:#17243a;padding:12px}.controls{display:none}.step,.card,.metric,table,.diagram{background:#f5f8fc!important;color:#17243a!important;break-inside:avoid}.step p,.rail p,.rail li,.grid3 p,.estimate ul,.caption,.fine,.subtitle,.metric .label,.metric .note{color:#34445a}h1,h2,h3,.hub .model-name{color:#17243a}.models-only .step.local{opacity:1}.bar{print-color-adjust:exact}.lanes{grid-template-columns:1.9fr 1fr}.section{break-before:auto}}
+</style>
+</head>
+<body>
+<main class="container">
+<header>
+ <p class="eyebrow">PDF → MARKDOWN → EPUB / ARCHITECTURE 04</p>
+ <div class="heading"><span class="dot" aria-hidden="true"></span><h1>pdf-to-epub v0.4.0 总体架构</h1></div>
+ <p class="subtitle">全页视觉证据 × 精确修改授权 × 可验证恢复 × 实际成品验收</p>
+ <div class="meta"><span class="pill ok">双书验收完成 · 2026-10-19</span><span class="pill">基线 v0.3.2</span><span class="pill">Nous / GPT-6.1 Sol</span><span class="pill">订阅计费路径</span></div>
+</header>
+
+<div class="metrics" aria-label="历史实测摘要">
+ <div class="metric"><span class="label">历史参考书 · 250 页</span><strong>10.1 万汉字</strong><span class="note">成品 MD 统计，含目录与注释等</span></div>
+ <div class="metric"><span class="label">记录到的输入 token</span><strong>1591.04 万</strong><span class="note">包含提供方记录的图像与文字输入</span></div>
+ <div class="metric"><span class="label">记录到的输出 token</span><strong>190.49 万</strong><span class="note">包含 usage 已计入的推理 token</span></div>
+ <div class="metric"><span class="label">合计 · 2082 个有用量响应</span><strong>1781.54 万</strong><span class="note">历史接续链，含补证与重试</span></div>
+</div>
+<p class="intro">当前外部模型参与多个生产环节，已超出 v0.2.0 图中的“侦察”范围。下图依据 v0.4.0 双书实际重建入口绘制；原版 CLI/GUI 设想没有直接沿用为当前已验收能力。</p>
+
+<div class="toolbar">
+ <div class="legend"><span><b style="background:var(--cyan)"></b>本地确定性处理</span><span><b style="background:var(--amber)"></b>外部模型调用</span><span><b style="background:var(--violet)"></b>证据与恢复</span></div>
+ <div class="controls" aria-label="图示视图"><button id="show-all" aria-pressed="true">完整架构</button><button id="show-models" aria-pressed="false">突出外部调用</button></div>
+</div>
+<section class="diagram" id="architecture" aria-label="v0.4.0 生产与验收流程图">
+ <div class="diagram-head"><strong>正式重建入口 · python -m engine.book_rebuild</strong><span>主流程自上而下 / 右侧为共用能力</span></div>
+ <div class="lanes">
+  <div class="flow">
+   <article class="step local"><div class="top"><h3><span class="num">00</span>原始输入与来源登记</h3><span class="tag">本地</span></div><p>原 PDF + 未污染的初始 Markdown、块坐标与图片。登记来源身份、文件摘要和原字位置。</p><code>SourceMap · 原输入不可覆盖</code></article>
+   <article class="step model"><div class="top"><h3><span class="num">01</span>初始解析修订 · 按需</h3><span class="tag">模型 + 本地</span></div><p>遗漏、混块或编号误解析：原页双读确认，再生成独立派生输入；不直接补写最终书稿。</p><code>parse_revision.py · --repair-plan</code></article>
+   <article class="step model"><div class="top"><h3><span class="num">02</span>封面与扉页识别</h3><span class="tag">模型 + 本地</span></div><p>从书籍两端探测出版功能，独立复核。符合条件的纯封面、纯扉页保留为完整原页影像。</p><code>book_surface.py · 仅有关页面</code></article>
+   <article class="step model"><div class="top"><h3><span class="num">03</span>全页独立双读</h3><span class="tag">模型 + 本地</span></div><p>观察原始页面、文字对象、字形与角色；两次读取分别绑定证据，检查实质内容是否都有来源。</p><code>structure_relations.py · 150 页约 300 次基础读取</code></article>
+   <article class="step model"><div class="top"><h3><span class="num">04</span>全书章节关系与导航意图</h3><span class="tag">模型 + 本地</span></div><p>按已发现标题组判断直接父子关系、目录对应和导航成员；上下文不足时局部补证。</p><code>book_forest_partition.py / book_forest.py</code></article>
+   <article class="step model"><div class="top"><h3><span class="num">05</span>正文逐差异审核 · 页眉页码处理</h3><span class="tag">模型 + 本地</span></div><p>重新定位、逐行观察，审核每项字形差异；页眉页码删除另行取证。程序只消费已核准的精确区间。</p><code>content_audit.py / visual_audit.py · 必要时补证或局部保原</code></article>
+   <article class="step model"><div class="top"><h3><span class="num">06</span>脚注原页配对</h3><span class="tag">模型 + 本地</span></div><p>对有注释的页面双读，确认正文注号与注体对应。本地执行编号、搬移与来源更新。</p><code>book_notes.py · 无脚注则跳过调用</code></article>
+   <article class="step local"><div class="top"><h3><span class="num">07</span>段内换行重排</h3><span class="tag">本地</span></div><p>在已证明的来源边界内整理物理行；跨页段落语义留给下一步确认。</p><code>structure.reflow_paragraphs · 不调用外部模型</code></article>
+   <article class="step model"><div class="top"><h3><span class="num">08</span>跨页正文衔接</h3><span class="tag">模型 + 本地</span></div><p>对两侧都有正文的页面边界双读，判定同段或分段。每个边界单独提交状态并保存证据。</p><code>book_flow.py · 150 页最多 149 个候选边界，基础双读最多 298 次</code></article>
+   <article class="step local"><div class="top"><h3><span class="num">09</span>Markdown / EPUB 封装与程序核验</h3><span class="tag">本地</span></div><p>来源与顺序闭合 → Pandoc EPUB3 → 正文等价、导航落点、脚注、图片资源及 XML/XHTML 检查。</p><code>epub_content.py / epub_package.py / qc.py</code></article>
+   <article class="step output local"><div class="top"><h3><span class="num">10</span>候选发布与实际成品复审</h3><span class="tag">交付</span></div><p>生产检查通过后发布 accepted；按验收约定继续独立复审原页、正文、章节、脚注和导航。</p><code>book.md + book.epub + resources + 来源账 + 验收报告</code></article>
+  </div>
+  <aside class="rail" aria-label="共用模型、恢复和验收说明">
+   <div class="card hub wide"><h3>↔ 外部视觉模型</h3><p class="model-name">Nous / GPT-6.1 Sol</p><p>实际模型标识：<br><code>openai/gpt-6.1-sol</code></p><div class="connector">左侧所有黄色节点均会使用此模型</div><p>发送：书页图像、必要的相邻页或局部细节、定位文字与绑定元数据。</p><p style="margin-top:10px">返回：字形观察、结构关系或逐项审核结果；本地程序验证并决定是否消费。</p><div class="call-list"><span>解析</span><span>封面</span><span>全页</span><span>章节</span><span>差异</span><span>脚注</span><span>跨页</span></div><p style="margin-top:14px">“双读”是同一配置模型的两次独立请求，不代表使用两家模型。重试、补证会增加调用数。</p></div>
+   <div class="card proof wide"><h3>证据与修改边界</h3><ul><li>保存原请求、图像摘要、响应及正常结束状态。</li><li>来源身份、原字符坐标与候选修改绑定。</li><li>模型判断语义，程序计算偏移和执行变更。</li><li>章节对应成立，不等于授权改写标题文字。</li><li>原印不可辨处按精确范围保原，不猜字。</li></ul></div>
+   <div class="card proof wide"><h3>恢复已有工作</h3><p>检查点保存 MD、来源映射、页面状态和生产者证据。</p><ul><li>验证原输入、旧请求、旧响应与阶段状态。</li><li>兼容的已完成工作接续，缺少的判断局部补做。</li><li>回放有效历史证据本身不新增模型调用。</li><li>旧观察不能伪装为新协议授权。</li></ul><p style="margin-top:12px">当前为显式、受校验的恢复入口；不意味着任意缓存都能无条件自动续跑。</p></div>
+   <div class="card wide"><h3>初始解析是前置依赖</h3><p>正式重建入口读取已有的初始解析。新书只有 PDF 时，需先经 MinerU 等解析链路生成 Markdown、坐标和图片。</p><p style="margin-top:10px">该解析链路的部署、额度或费用应单独确认；不能从本次 Nous 日志推导其成本。</p></div>
+   <div class="card warning wide"><h3>验收边界</h3><p>程序通过、页面覆盖与 accepted 发布，均不自动等于最终独立成品验收完成。</p><ul><li>独立复审属于交付流程，非入口自动保证。</li><li>人工核对与编码助手用量不在下方生产 API 统计中。</li><li>亚马逊服务器转换不属于本次验收。</li></ul></div>
+  </aside>
+ </div>
+</section>
+
+<section class="section" aria-labelledby="usage-title">
+ <div class="section-head"><div><h2 id="usage-title">Token 用在哪里？</h2><p class="caption">《漫长的革命》选定验收接续链 · 250 页 / 约 10.1 万汉字 · 实际 usage 按请求协议归类</p></div></div>
+ <div class="table-wrap"><table><thead><tr><th scope="col">外部调用环节</th><th scope="col">响应数</th><th scope="col">输入 / 万 token</th><th scope="col">输出 / 万 token</th><th scope="col">合计 / 万 token</th><th scope="col">占总量</th></tr></thead><tbody>
+ <tr><td>初始解析修订</td><td>14</td><td>19.10</td><td>0.31</td><td>19.42</td><td class="bar-cell"><div class="bar" aria-label="1.1%"><span style="width:1.1%"></span></div>1.1%</td></tr>
+ <tr><td>封面与扉页</td><td>10</td><td>19.26</td><td>0.17</td><td>19.43</td><td class="bar-cell"><div class="bar" aria-label="1.1%"><span style="width:1.1%"></span></div>1.1%</td></tr>
+ <tr><td>全页双读</td><td>501</td><td>263.15</td><td>124.02</td><td>387.17</td><td class="bar-cell"><div class="bar" aria-label="21.7%"><span style="width:21.7%"></span></div>21.7%</td></tr>
+ <tr><td>章节关系</td><td>121</td><td>445.23</td><td>9.58</td><td>454.81</td><td class="bar-cell"><div class="bar" aria-label="25.5%"><span style="width:25.5%"></span></div>25.5%</td></tr>
+ <tr><td>正文差异与页眉页码</td><td>872</td><td>588.80</td><td>47.98</td><td>636.77</td><td class="bar-cell"><div class="bar" aria-label="35.7%"><span style="width:35.7%"></span></div>35.7%</td></tr>
+ <tr><td>脚注配对</td><td>136</td><td>35.60</td><td>1.88</td><td>37.48</td><td class="bar-cell"><div class="bar" aria-label="2.1%"><span style="width:2.1%"></span></div>2.1%</td></tr>
+ <tr><td>跨页段落</td><td>428</td><td>219.91</td><td>6.55</td><td>226.45</td><td class="bar-cell"><div class="bar" aria-label="12.7%"><span style="width:12.7%"></span></div>12.7%</td></tr>
+ </tbody><tfoot><tr><td>总计</td><td>2082</td><td>1591.04</td><td>190.49</td><td>1781.54</td><td>100%</td></tr></tfoot></table></div>
+ <p class="fine">输入精确值 15,910,449；输出 1,904,929；合计 17,815,378。数字四舍五入可能产生尾差。已按模型及响应 ID 去重；另有 18 个无 usage 响应未计入，不能视为零用量。正文与页眉观察共用协议，故合并统计。</p>
+ <div class="grid3">
+  <article class="card"><h3 style="color:var(--amber)">为什么超过原书字数很多？</h3><p>原图、定位文字和结构上下文会多次进入不同请求。全页读取后，还要做关系判断、逐差异审核及段落检查；章节判断可能携带较大的全书关系上下文。</p></article>
+  <article class="card"><h3 style="color:var(--cyan)">不会重复加算的部分</h3><p>缓存输入约 35.43 万已包含在输入总量；usage 已计入的推理 token 包含在输出中；图像已由提供方计入 prompt 用量时，不再叠加估算。</p></article>
+  <article class="card"><h3 style="color:var(--violet)">这份历史样本的局限</h3><p>含重试、补证和接续开发过程中的部分开销，不是稳定版本一次从头完成的基准，也不是整个项目一周的全部消耗。</p></article>
+ </div>
+</section>
+
+<section class="section" aria-labelledby="estimate-title">
+ <h2 id="estimate-title">下一本：10 万字 × 150 页</h2>
+ <p class="caption">保持当前完整核验强度；扫描清晰、章节和脚注复杂度与参考书相近。以下为工程预算，不是已实测承诺。</p>
+ <div class="estimate" style="margin-top:16px">
+  <article class="card"><h3>预计生产 API token</h3><span class="big">1200 万 ～ 2200 万</span><ul><li>输入约 1100 万～1900 万。</li><li>输出约 100 万～300 万。</li><li>为局部重试和补证预留至 2500 万；不是硬上限。</li></ul></article>
+  <article class="card"><h3>外推依据与订阅口径</h3><p class="caption">若仅将参考书的全页观察及跨页环节按 150/250 缩放，其他阶段暂保留，得到约 1536 万 token 的参照点；考虑新书差异后使用左侧区间。</p><p class="caption">同样的 10 万字装进更少页面，单页更密集，不能把全流程直接按页数打六折。</p><p class="caption">历史响应标注 subscription_billed、额外费用 0。Token 消耗仍存在，但本地日志无法把它精确换算为账户剩余额度百分比。</p></article>
+ </div>
+</section>
+
+<nav class="sources" aria-label="依据与相关文件"><a href="architecture-v0.2.0.html">原版架构图</a><a href="../engine/book_rebuild.py">v0.4.0 实际重建入口</a><a href="V040_ACCEPTANCE.md">双书验收记录</a><a href="../runs/v040-20261015/cost-estimate-150p-20261019/usage-summary.json">用量汇总</a><a href="../runs/v040-20261015/cost-estimate-150p-20261019/stage-usage.json">分环节统计</a></nav>
+<footer>依据 2026-10-19 本地代码与实际生产证据绘制。沿用 v0.2.0 的深色网格、彩色模块和纵向流程风格；功能与边界按 v0.4.0 重绘。图中不包含凭证或书籍正文，可离线打开。</footer>
+</main>
+<script>
+const diagram=document.getElementById('architecture');
+const all=document.getElementById('show-all');
+const models=document.getElementById('show-models');
+function selectView(modelOnly){diagram.classList.toggle('models-only',modelOnly);all.setAttribute('aria-pressed',String(!modelOnly));models.setAttribute('aria-pressed',String(modelOnly));}
+all.addEventListener('click',()=>selectView(false));models.addEventListener('click',()=>selectView(true));
+</script>
+</body>
+</html>

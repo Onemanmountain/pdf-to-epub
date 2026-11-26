@@ -25,7 +25,7 @@ SCHEMA = "targeted_review_v050_1"
 IMAGE_POLICY = "original-target-crop-144dpi-v2"
 MAX_LITERAL = 96
 FURNITURE = {"running_header", "running_footer", "running_furniture", "furniture_candidate"}
-ROLES = {"body", "heading", "caption", "footnote", "toc", "author", "non_text", "reference", "frontmatter", "toc_entry"} | FURNITURE
+ROLES = {"body", "heading", "inset_title", "caption", "footnote", "toc", "author", "non_text", "reference", "frontmatter", "toc_entry"} | FURNITURE
 PROTECTED = re.compile(r"`[^`]*`|\$[^$\n]*\$|!?\[[^\]]*\]\([^)]*\)|\[\^[^\]]+\]|<[^>]+>|\\.")
 
 
@@ -111,6 +111,8 @@ def plan_tasks(document, prepared, sample_pages=3, seed=0, include_low=False, *,
         key = tuple(sorted(ids)) if ids else ("unmapped-page", issue["page"])
         if low:
             key = ("low_priority", key)  # Keep existing higher-priority units/cache keys unchanged.
+        if issue.get('visual_candidates'):
+            key = ('focused_visual', issue['issue_id'])
         groups.setdefault(key, []).append(issue)
     tasks = []
     for _, issues in groups.items():
@@ -123,6 +125,10 @@ def plan_tasks(document, prepared, sample_pages=3, seed=0, include_low=False, *,
                           else "low" if all(i.get("severity") == "low" for i in issues) else "medium",
                           issue_ids=[i["issue_id"] for i in issues],
                           reason="; ".join(i["reason"] for i in issues)))
+        if issues[0].get('visual_candidates'):
+            tasks[-1]['visual_candidates'] = copy.deepcopy(issues[0]['visual_candidates'])
+        if len(issues)==1 and issues[0].get('printed_boundary'):
+            tasks[-1]['printed_boundary'] = issues[0]['printed_boundary']
     low_tasks = sorted((t for t in tasks if t["severity"] == "low"), key=lambda t: (t["page"], t["task_id"]))
     ordinary = sorted((t for t in tasks if t["source_ids"] and t["severity"] != "low"),
                       key=lambda t: (t["severity"] != "high", t["page"], t["task_id"]))
@@ -164,11 +170,26 @@ def _image_regions(blocks, task):
         if task.get("sample") or 'requested_page' in task.get('kinds', []) or not task["source_ids"] or not valid:
             crop = [0.0, 0.0, 1.0, 1.0]
         else:
+            boxes += [c['bbox'] for c in task.get('visual_candidates', {}).get('items', [])]
             crop = [max(0.0, min(b[0] for b in boxes) - .05),
                     max(0.0, min(b[1] for b in boxes) - .06),
                     min(1.0, max(b[2] for b in boxes) + .05),
                     min(1.0, max(b[3] for b in boxes) + .06)]
+        if task.get('kinds') == ['paragraph_boundary'] and len(task['pages']) == 2 and valid:
+            if page == task['pages'][0]: crop[1] = max(crop[1], max(b[3] for b in boxes) - .18)
+            else: crop[3] = min(crop[3], min(b[1] for b in boxes) + .18)
+        if task.get('kinds') == ['contents_like_page']: crop = [0.,0.,1.,1.]
         regions.append(dict(page=page, crop_box=[round(v, 6) for v in crop]))
+    candidates=task.get('visual_candidates',{}).get('items',[])
+    if candidates:
+        if task['visual_candidates']['kind']=='furniture':
+            return [dict(page=task['page'],crop_box=[0.,0.,1.,1.])]
+        focused=[]
+        for candidate in candidates:
+            b=candidate['bbox']
+            focused.append(dict(page=task['page'],crop_box=[max(0.,b[0]-.012),max(0.,b[1]-.006),
+                                                           min(1.,b[2]+.012),min(1.,b[3]+.006)]))
+        return focused
     return regions
 
 
@@ -195,6 +216,7 @@ def render_images(document, task):
 
 def _prompt(task, blocks):
     targets = [dict(source_id=b["source_id"], page=b["page"], bbox=b.get("bbox"),
+                    **({"join_previous":True} if b.get("join_previous") else {}),
                     text=b["text"], role=b.get("role", b.get("kind")), level=b.get("level"),
                     omitted=b.get("omitted", False)) for b in blocks if b["source_id"] in task["source_ids"]]
     return (SCHEMA + "\nCheck only the named targets against supplied ORIGINAL image regions (zero-based page IDs). "
@@ -358,6 +380,8 @@ def _apply(blocks, values, task, key, origin):
             operations.append(dict(kind="review_structure", source_id=source["source_id"], page=source["page"],
                                    task_id=task["task_id"], cache_key=key, origin=origin,
                                    field=field, old=source.get(field), new=new))
+            if value.get("derived_policy", {}).get("derived_field")==field:
+                operations[-1]["derived_policy"] = copy.deepcopy(value["derived_policy"])
             source[field] = new
             if field == "omitted" and new:
                 source["omission_reason"] = value["reason"]
@@ -469,7 +493,8 @@ class NousAdapter:
 def run_review(document, prepared, outdir, *, callback=None, model="offline", max_calls=0,
                max_output_tokens=0, max_input_tokens=None, per_call_output_tokens=2048,
                sample_pages=3, seed=0, manual_decisions=None, image_loader=None, task_ids=None,
-               review_pages=(), review_boundaries=()):
+               review_pages=(), review_boundaries=(), protocol=None, preserve_attempt_receipts=False, local_queue=False,
+               defer_contents=False):
     """Review bounded units. Completed or uncertain paid units replay without calls.
 
     Manual input is ``{task_id: {reviewer, evidence, response}}``; it is visibly
@@ -493,15 +518,24 @@ def run_review(document, prepared, outdir, *, callback=None, model="offline", ma
                                  or any(not isinstance(task_id, str) for task_id in task_ids)):
         raise ValueError("task_ids must be an explicit collection of task ID strings")
     folder = Path(outdir)
+    if type(preserve_attempt_receipts) is not bool or preserve_attempt_receipts and callback is not None:
+        raise ValueError("preserving original attempt receipts requires a no-request replay")
     with _lock(folder):
         return _run(document, prepared, folder, callback=callback, model=model, max_calls=max_calls,
                     max_output_tokens=max_output_tokens, max_input_tokens=max_input_tokens,
                     per_call_output_tokens=per_call_output_tokens, sample_pages=sample_pages, seed=seed,
                     manual_decisions=manual_decisions or {}, image_loader=image_loader or render_images,
-                    task_ids=task_ids, review_pages=review_pages, review_boundaries=review_boundaries)
+                    task_ids=task_ids, review_pages=review_pages, review_boundaries=review_boundaries,
+                    protocol=protocol, preserve_attempt_receipts=preserve_attempt_receipts,
+                    local_queue=local_queue, defer_contents=defer_contents)
 
 
 def _run(document, prepared, folder, **options):
+    # An opt-in response protocol shares this exact request/budget/recovery loop.
+    # The default schema, prompt, validation and cache keys remain unchanged.
+    protocol = options.get("protocol")
+    preserve_attempts = options.get("preserve_attempt_receipts", False)
+    schema = protocol.schema if protocol is not None else SCHEMA
     blocks = copy.deepcopy(prepared["blocks"])
     pdf = Path(document["pdf"])
     pdf_hash = hashlib.sha256(pdf.read_bytes()).hexdigest() if pdf.is_file() else None
@@ -536,11 +570,12 @@ def _run(document, prepared, folder, **options):
     pending = []
     cache_hits = 0
     initial_calls = len(attempts)
+    backend_unavailable = False
     for task in tasks:
         context = [b for b in blocks if b["page"] in task["pages"]]
-        prompt = _prompt(task, blocks)
+        prompt = protocol.prompt(task, blocks) if protocol is not None else _prompt(task, blocks)
         manual = options["manual_decisions"].get(task["task_id"])
-        key = _hash(dict(schema=SCHEMA, input=document["input_digest"], pdf=pdf_hash,
+        key = _hash(dict(schema=schema, input=document["input_digest"], pdf=pdf_hash,
                          task=task, model=options["model"], context=context,
                          image_policy=IMAGE_POLICY, prompt=prompt,
                          manual=manual))
@@ -552,6 +587,13 @@ def _run(document, prepared, folder, **options):
                 if unit["cache_key"] != key:
                     raise ValueError("cached unit key mismatch")
                 response, origin = unit["response"], unit["origin"]
+                if protocol is not None and origin == "model":
+                    matching = [a for a in attempts if a["cache_key"] == key
+                                and a["number"] == unit.get("attempt_number")]
+                    if (len(matching) != 1 or matching[0].get("raw") != response
+                            or unit.get("request_sha256") != _hash(matching[0].get("request"))):
+                        raise ValueError("extended cached unit lacks its exact original request/response")
+                    attempt = matching[0]
                 cache_hits += 1
             elif task["task_id"] not in selected_tasks:
                 previous = [a for a in attempts if a["cache_key"] == key]
@@ -579,7 +621,15 @@ def _run(document, prepared, folder, **options):
                         pending.append(dict(task_id=task["task_id"], source_ids=task["source_ids"], status="previous_failure_or_interruption",
                                             reason="Existing paid/ambiguous attempt is retained; no automatic retry."))
                         continue
-                elif task.get("severity") == "low" and options["task_ids"] is None and task['task_id'] not in requested_ids:
+                elif options.get("defer_contents") and task["kinds"] == ["contents_like_page"] and task["task_id"] not in requested_ids:
+                    pending.append(dict(task_id=task["task_id"], source_ids=task["source_ids"], status="awaiting_final_layout"))
+                    continue
+                elif (options.get("local_queue") and task["kinds"] == ["uncertain_furniture"] and task["source_ids"]
+                      and all(any(op.get("source_id") == sid and op.get("field") == "omitted" and op.get("new") is True
+                                  for op in operations) for sid in task["source_ids"])):
+                    pending.append(dict(task_id=task["task_id"], source_ids=task["source_ids"], status="already_omitted"))
+                    continue
+                elif not options.get("local_queue") and task.get("severity") == "low" and options["task_ids"] is None and task['task_id'] not in requested_ids:
                     pending.append(dict(task_id=task["task_id"], issue_ids=task["issue_ids"], source_ids=task["source_ids"],
                                         status="low_priority_unreviewed",
                                         reason="Low-priority issue needs explicit task selection or manual evidence; no automatic request."))
@@ -587,6 +637,10 @@ def _run(document, prepared, folder, **options):
                 elif options["callback"] is None:
                     pending.append(dict(task_id=task["task_id"], source_ids=task["source_ids"], status="offline_unreviewed",
                                         reason="Offline mode: this unit has not received visual review."))
+                    continue
+                elif backend_unavailable:
+                    pending.append(dict(task_id=task['task_id'],source_ids=task['source_ids'],status='backend_unavailable',
+                                        reason='An earlier transport/model-server failure stopped new requests in this invocation; no fallback or retry.'))
                     continue
                 else:
                     totals = _stats(attempts, cache_hits)
@@ -608,6 +662,8 @@ def _run(document, prepared, folder, **options):
                                    model=options["model"], max_output_tokens=cap, estimated_input_tokens=estimate,
                                    request=dict(prompt=prompt, images=images, max_output_tokens=cap),
                                    usage=None, duration_seconds=None, started_at=time.time())
+                    if protocol is not None:
+                        attempt["request_sha256"] = _hash(attempt["request"])
                     path = folder / "attempts" / f"{number:06d}.json"
                     _save(path, attempt)  # Reserve BEFORE invoking the physical request.
                     attempts.append(attempt)
@@ -619,10 +675,12 @@ def _run(document, prepared, folder, **options):
                         if isinstance(value, dict) and "request" in value:
                             attempt["provider_request"] = value["request"]
                     except BaseException as exc:
+                        if getattr(exc,'review_backend_unavailable',False):
+                            backend_unavailable = True
                         original = getattr(exc, "review_response", None)
                         attempt.update(status="interrupted" if not isinstance(exc, Exception) else "failed",
                                        error=f"{type(exc).__name__}: {exc}", response=original,
-                                       usage=original.get("usage") if isinstance(original, dict) else None)
+                                       usage=getattr(exc, "review_usage", None) or (original.get("usage") if isinstance(original, dict) else None))
                         if getattr(exc, "review_request", None) is not None:
                             attempt["provider_request"] = exc.review_request
                         raise
@@ -630,19 +688,35 @@ def _run(document, prepared, folder, **options):
                         attempt["duration_seconds"] = time.monotonic() - started
                         _save(path, attempt)
                     response = raw
-            values, systemic = _validated(response, task, blocks, allowed_omissions)
-            unit = dict(schema=SCHEMA, cache_key=key, task_id=task["task_id"], origin=origin,
+            extensions = None
+            if protocol is not None and origin == "model":
+                if attempt is None:
+                    raise ValueError("extended model response lacks a physical request receipt")
+                if attempt.get("request_sha256") != _hash(attempt["request"]):
+                    raise ValueError("extended request differs from its pre-request receipt")
+                values, systemic, extensions = protocol.validate(
+                    response, task, blocks, allowed_omissions, request=attempt["request"],
+                    cache_key=key, attempt_number=attempt["number"])
+            else:
+                values, systemic = _validated(response, task, blocks, allowed_omissions)
+            unit = dict(schema=schema, cache_key=key, task_id=task["task_id"], origin=origin,
                         response=response, manual_provenance={k: manual[k] for k in ("reviewer", "evidence")} if manual else None)
+            if extensions is not None:
+                unit.update(attempt_number=attempt["number"], request_sha256=_hash(attempt["request"]), extensions=extensions)
             _save(unit_path, unit)  # Commit the unit before mutating derived book state.
             if attempt is not None:
                 attempt["status"] = "completed"
-                _save(folder / "attempts" / f"{attempt['number']:06d}.json", attempt)
+                if not preserve_attempts:
+                    _save(folder / "attempts" / f"{attempt['number']:06d}.json", attempt)
             operations.extend(_apply(blocks, values, task, key, origin))
             decisions.append(dict(task_id=task["task_id"], origin=origin, cache_key=key, decisions=values))
+            if extensions is not None:
+                decisions[-1]["extensions"] = extensions
             uncertain = [v["source_id"] for v in values if v["status"] == "uncertain"]
             if uncertain:
                 pending.append(dict(task_id=task["task_id"], source_ids=uncertain, status="uncertain", reason="Visible evidence remained unclear."))
-            if systemic or task["sample"] and any(v["status"] == "edit" for v in values):
+            if systemic or task["sample"] and (any(v["status"] == "edit" for v in values)
+                    or extensions and (extensions.get("layouts") or extensions.get("additions"))):
                 target_roles = {b.get("role") for b in context if b["source_id"] in task["source_ids"]}
                 candidates = {b["page"] for b in blocks if b.get("role") in target_roles and not b.get("omitted")}
                 if not candidates:
@@ -659,13 +733,16 @@ def _run(document, prepared, folder, **options):
         except Exception as exc:
             if attempt is not None and attempt["status"] == "response_received" and not isinstance(exc, OSError):
                 attempt.update(status="invalid_response", error=f"{type(exc).__name__}: {exc}")
-                _save(folder / "attempts" / f"{attempt['number']:06d}.json", attempt)
+                if not preserve_attempts:
+                    _save(folder / "attempts" / f"{attempt['number']:06d}.json", attempt)
             pending.append(dict(task_id=task["task_id"], source_ids=task["source_ids"], status="rejected",
                                 reason=f"{type(exc).__name__}: {exc}"))
+            if protocol is not None:
+                pending[-1]["origin"] = origin
     stats = _stats(attempts, cache_hits)
     stats.update(new_calls=len(attempts) - initial_calls, reviewed_units=len(decisions), pending_units=len(pending),
                  selected_units=len(selected_tasks) if options["task_ids"] is not None else
-                 sum(t.get("severity") != "low" or t["task_id"] in options["manual_decisions"] or t['task_id'] in requested_ids for t in tasks),
+                 sum(options.get("local_queue") or t.get("severity") != "low" or t["task_id"] in options["manual_decisions"] or t['task_id'] in requested_ids for t in tasks),
                  confirmed_units=sum(all(v["status"] != "uncertain" for v in d["decisions"]) for d in decisions),
                  sample_pages=[t["page"] for t in tasks if t["sample"]])
     result = dict(blocks=blocks, operations=operations, decisions=decisions, pending=pending,

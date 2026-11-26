@@ -1,0 +1,27 @@
+{
+  "provider": "ollama",
+  "ollama": {
+    "endpoint": "http://127.0.0.1:11434",
+    "model": "qwen2.5vl:7b",
+    "num_ctx": 16384,
+    "image_max_edge": 1600,
+    "timeout": 600,
+    "keep_alive": "5m"
+  },
+  "local_budget": {
+    "max_calls": 64,
+    "per_call_output_tokens": 2048,
+    "output_token_budget": 131072,
+    "input_token_estimate_budget": null
+  },
+  "external": {
+    "enabled": false,
+    "model": "openai/gpt-6.1-sol",
+    "max_calls": 0,
+    "per_call_output_tokens": 2048,
+    "output_token_budget": 0,
+    "input_token_estimate_budget": null,
+    "hermes_root": null,
+    "hermes_python": null
+  }
+}
