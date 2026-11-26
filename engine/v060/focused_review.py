@@ -7,6 +7,7 @@ import json
 import re
 
 POLICY='focused_visual_candidates_v4'
+FACSIMILE_ANSWERS = ('handwritten_facsimile', 'printed_text', 'uncertain')
 
 
 class FocusedMap(dict):
@@ -18,6 +19,13 @@ def encode(request):
     targets={t['source_id']:t for t in request['targets']}
     state=FocusedMap(kind=candidates['kind'], targets=targets, task=task)
     state['items']=candidates['items']
+    if candidates['kind'] == 'facsimile':
+        question = ('这张原图裁片里的主要内容是什么？只判断图像，不转写文字。'
+                    '如果整块是手写原稿的影印或照片，能看到笔迹、连笔或手写修改，选 handwritten_facsimile。'
+                    '如果是普通排印文字，选 printed_text。若有混合内容、区域不完整或看不清，选 uncertain。')
+        schema = {'type': 'object', 'additionalProperties': False, 'required': ['classification'],
+                  'properties': {'classification': {'type': 'string', 'enum': list(FACSIMILE_ANSWERS)}}}
+        return question, schema, state
     items=[]
     for number,c in enumerate(candidates['items']):
         item=dict(candidate=number, bbox=c['bbox'], image_index=number)
@@ -97,6 +105,11 @@ def _unique(pairs):
 
 def decode(raw,state):
     response=json.loads(raw,object_pairs_hook=_unique)
+    if state['kind'] == 'facsimile':
+        if (not isinstance(response,dict) or set(response) != {'classification'}
+                or response['classification'] not in FACSIMILE_ANSWERS):
+            raise ValueError('invalid facsimile classification')
+        return json.dumps(response)
     if state.get('furniture'):
         if state.get('separator_judgment'):
             if (not isinstance(response,dict) or set(response)!={'position'}

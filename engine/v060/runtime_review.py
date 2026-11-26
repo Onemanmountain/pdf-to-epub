@@ -11,6 +11,7 @@ from pathlib import Path
 from engine.v050.document import canonical, digest, save_json
 from engine.v050 import review as shared
 from .augment import augment
+from .focused_review import FACSIMILE_ANSWERS
 from .layout import load_layout, attach_layout, _parent_digest
 from .printed_layout import heading_evidence
 
@@ -47,6 +48,11 @@ class RuntimeProtocol:
         self.seen_slots = set()
 
     def prompt(self, task, blocks):
+        if task.get("visual_candidates", {}).get("kind") == "facsimile":
+            # The OCR can contain megabytes of repetition. Only the original pixels
+            # are needed to classify it. The shared review key binds the full context.
+            return "Classify the nominated original region.\nREQUEST=" + json.dumps(
+                dict(task=task, targets=[]), ensure_ascii=False, separators=(",", ":"))
         prompt = shared._prompt(task, blocks).replace(shared.SCHEMA, SCHEMA, 1)
         prompt = prompt.replace("keys decisions and systemic.", "keys decisions, systemic, source_layouts and source_additions.")
         prompt = prompt.replace("Never invent an unregistered source.", "Use source_additions only for short clearly visible omissions, as specified below.")
@@ -111,13 +117,65 @@ class RuntimeProtocol:
                           pdf_sha256=self.document["input_hashes"]["pdf"])
         return dict(path=str(path), sha256=image_hash, audit_reference=f"runtime request {cache_key} attempt {attempt_number}"), provenance
 
+    def _facsimile(self, payload, task, blocks, request, cache_key, attempt_number):
+        if (not isinstance(payload, dict) or set(payload) != {"classification"}
+                or payload["classification"] not in FACSIMILE_ANSWERS):
+            raise ValueError("invalid local facsimile classification")
+        items = task["visual_candidates"]["items"]
+        if len(items) != 1 or len(task["pages"]) != 1 or len(request.get("images", [])) != 1:
+            raise ValueError("facsimile review requires exactly one region on one page")
+        candidate = items[0]
+        ids, bbox, page = candidate["source_ids"], candidate["bbox"], task["page"]
+        if (not ids or sorted(ids) != sorted(task["source_ids"]) or len(set(ids)) != len(ids)
+                or candidate["loop_source_id"] not in ids or task["pages"] != [page]
+                or task["image_regions"] != [dict(page=page, crop_box=bbox)]):
+            raise ValueError("facsimile target or original image region differs from nomination")
+        evidence, provenance = self._evidence(task, request, 0, bbox, cache_key, attempt_number)
+        originals = {b["source_id"]: b for b in self.document["blocks"] if b["page"] == page}
+        group = [b for b in blocks if b["source_id"] in ids]
+        if [b["source_id"] for b in group] != ids:
+            raise ValueError("facsimile source sequence differs from reading order")
+        hashes = {}
+        for block in group:
+            sid = block["source_id"]
+            original = originals.get(sid)
+            box = block.get("bbox")
+            if (not original or block.get("omitted") or original["text"] != block["text"]
+                    or original.get("bbox") != box or not box
+                    or not (bbox[0] <= box[0] < box[2] <= bbox[2] and bbox[1] <= box[1] < box[3] <= bbox[3])):
+                raise ValueError("facsimile source changed or lies outside original image region")
+            hashes[sid] = digest(block["text"])
+        cap = candidate.get("caption_source_id")
+        if cap is not None and (cap not in originals or cap in ids):
+            raise ValueError("facsimile caption must be a separate source on this page")
+        for sid, source in originals.items():
+            box = source.get("bbox")
+            if sid not in hashes and box and bbox[0] < box[2] and box[0] < bbox[2] and bbox[1] < box[3] and box[1] < bbox[3]:
+                raise ValueError("facsimile overlaps a source outside the nominated group")
+        answer = payload["classification"]
+        observation_only = candidate.get("extent_uncertain") is True
+        confirmed = answer == "handwritten_facsimile" and not observation_only
+        reason = "Local visual classification of the region: " + answer
+        if observation_only:
+            reason += ". The source crop proves no complete manuscript boundary; keep the OCR issue open."
+        values, systemic = shared._validated(dict(decisions=[dict(source_id=sid, status="no_change" if confirmed else "uncertain",
+            edits=[], structure=None, reason=reason) for sid in ids],
+            systemic=None), task, blocks)
+        extension = dict(origin="runtime_model", response_sha256=digest(canonical(payload)))
+        extension["facsimile_observation" if observation_only else "facsimile"] = dict(
+            classification=answer, physical_page=page+1, bbox=bbox, source_ids=ids, source_text_sha256=hashes,
+            loop_source_id=candidate["loop_source_id"], caption_source_id=cap, evidence=evidence, runtime_provenance=provenance)
+        return values, systemic, extension
+
     def validate(self, response, task, blocks, allowed_omissions, *, request, cache_key, attempt_number):
         payload = _json(response)
+        if request.get("prompt") != self.prompt(task, blocks):
+            raise ValueError("runtime response is not bound to this exact prompt/context")
+        if task.get("visual_candidates", {}).get("kind") == "facsimile":
+            return self._facsimile(payload, task, blocks, request, cache_key, attempt_number)
         if (not isinstance(payload, dict) or not {"decisions", "systemic"} <= set(payload)
                 or set(payload) - {"decisions", "systemic", "source_layouts", "source_additions"}):
             raise ValueError("unsupported runtime response fields")
-        if request.get("prompt") != self.prompt(task, blocks):
-            raise ValueError("runtime response is not bound to this exact prompt/context")
         validation = {key: copy.deepcopy(payload[key]) for key in ("decisions", "systemic")}
         derived = {}
         for value in validation.get("decisions", []) if isinstance(validation.get("decisions"), list) else []:
@@ -303,8 +361,12 @@ class RuntimeProtocol:
         directory = Path(directory)
         by_id = {b["source_id"]: b for b in reviewed["blocks"]}
         layouts, additions, pending = [], [], []
+        candidates = []
         for decision in reviewed["decisions"]:
             extension = decision.get("extensions", {})
+            image = extension.get("facsimile")
+            if image and image["classification"] == "handwritten_facsimile":
+                candidates.append((decision["task_id"], image))
             group_layouts, group_additions = extension.get("layouts", []), extension.get("additions", [])
             try:
                 for item in group_layouts:
@@ -334,6 +396,33 @@ class RuntimeProtocol:
             expected = _save_manifest(path, self._layout_manifest(items))
             receipt = load_layout(document, path, expected)
             artifacts["layout"] = dict(path=str(path), sha256=expected)
+        facsimiles = []
+        if candidates:
+            from .facsimile import validate_scope
+            final_blocks = [by_id.get(b["source_id"], b) for b in document["blocks"]]
+            covered = {item["source_id"] for item in (receipt or {}).get("items", [])}
+            # A validated continuation must retain a text anchor in the EPUB,
+            # even when the new line falls just outside the image's source group.
+            covered.update(b["relation"]["anchor_source_id"] for b in document["blocks"]
+                           if b.get("relation", {}).get("kind") == "continue")
+            for task_id, image in candidates:
+                ids = set(image["source_ids"])
+                if image["caption_source_id"]:
+                    ids.add(image["caption_source_id"])
+                try:
+                    validate_scope(document, final_blocks, image)
+                    if ids.intersection(covered):
+                        raise ValueError("facsimile conflicts with a text layout, continuation anchor or confirmed region")
+                    covered.update(ids)
+                    facsimiles.append(image)
+                except ValueError as exc:
+                    pending.append(dict(task_id=task_id, status="runtime_extension_conflict",
+                                        reason=str(exc), source_ids=image["source_ids"]))
+        if facsimiles:
+            path = directory / "runtime-facsimiles.json"
+            manifest = dict(pdf_sha256=document["input_hashes"]["pdf"], items=facsimiles)
+            artifacts["facsimiles"] = dict(path=str(path), sha256=_save_manifest(path, manifest))
+            document = dict(document, facsimiles=facsimiles)
         return document, receipt, dict(origin="runtime_model", layout_sources=len(layouts),
             layout_breaks=sum(len(i["breaks"]) for i in layouts), added_sources=len(additions),
-            rejected_extensions=len(pending)), artifacts, pending
+            facsimile_regions=len(facsimiles), rejected_extensions=len(pending)), artifacts, pending

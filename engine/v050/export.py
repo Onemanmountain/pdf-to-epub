@@ -96,7 +96,7 @@ def _note_text(block):
     return text
 
 
-def render_book(document, prepared):
+def render_book(document, prepared, *, facsimiles=None):
     blocks = prepared["blocks"]
     original = {b["source_id"]: b for b in document["blocks"]}
     if len(original) != len(document["blocks"]) or [b["source_id"] for b in blocks] != list(original):
@@ -110,6 +110,8 @@ def render_book(document, prepared):
     prefix_rows = {}
     cursor = 0
     previous_body = False
+    after_facsimile = False
+    figure_offsets = {}
     for block in blocks:
         sid, role = block["source_id"], block.get("role", "body")
         before = original[sid]
@@ -121,6 +123,26 @@ def render_book(document, prepared):
             raise ValueError("source location changed")
         row = dict(source_id=sid, page=block["page"], order=block["order"],
                    original_text_sha256=digest(before["text"]), text_sha256=digest(block["text"]), role=role)
+        replacement = (facsimiles or {}).get(sid)
+        if replacement:
+            anchor = replacement["anchor"]
+            row.update(disposition=replacement["disposition"], facsimile_source_id=anchor)
+            if sid == anchor:
+                figure = replacement["markdown"]
+                separator = "\n\n" if fragments else ""
+                fragments.append(separator + figure)
+                start = cursor + len(separator)
+                cursor = start + len(figure)
+                figure_offsets[anchor] = start
+                row.update(span=[start, cursor], rendered_sha256=digest(figure))
+            elif "caption_markup" in replacement:
+                caption = replacement["caption_markup"]
+                start = figure_offsets[anchor] + len("![")
+                row.update(span=[start, start + len(caption)], rendered_sha256=digest(caption))
+            ledger.append(row)
+            previous_body = False
+            after_facsimile = True
+            continue
         if block.get("omitted"):
             reason = block.get("omission_reason")
             if not reason or role not in ("running_header", "running_footer", "page_number", "furniture", "running_furniture"):
@@ -178,7 +200,8 @@ def render_book(document, prepared):
             text = "  \n".join(inline(line) for line in text.splitlines())
         else:
             text = inline(text)
-        join = bool(block.get("join_previous"))
+        join = bool(block.get("join_previous")) and not after_facsimile
+        after_facsimile = False
         if join and (not previous_body or role != "body"):
             raise ValueError("paragraph join crosses a non-body boundary")
         separator = "\n\n" if fragments else ""

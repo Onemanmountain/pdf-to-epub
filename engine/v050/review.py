@@ -82,6 +82,10 @@ def _requested_scopes(document, blocks, review_pages=(), review_boundaries=()):
 
 
 def _same_scope(task, scope):
+    # One question about a crop, or an unresolved signal without a crop,
+    # cannot satisfy an explicit page inspection just by sharing source IDs.
+    if task.get('visual_candidates') or task.get('kind') == 'ocr_phrase_loop':
+        return False
     return task['pages'] == scope['pages'] and set(task['source_ids']) == set(scope['source_ids'])
 
 
@@ -113,6 +117,8 @@ def plan_tasks(document, prepared, sample_pages=3, seed=0, include_low=False, *,
             key = ("low_priority", key)  # Keep existing higher-priority units/cache keys unchanged.
         if issue.get('visual_candidates'):
             key = ('focused_visual', issue['issue_id'])
+        elif issue['kind'] == 'ocr_phrase_loop':
+            key = ('unlocated_phrase_loop', issue['issue_id'])
         groups.setdefault(key, []).append(issue)
     tasks = []
     for _, issues in groups.items():
@@ -182,6 +188,8 @@ def _image_regions(blocks, task):
         regions.append(dict(page=page, crop_box=[round(v, 6) for v in crop]))
     candidates=task.get('visual_candidates',{}).get('items',[])
     if candidates:
+        if task['visual_candidates']['kind'] == 'facsimile':
+            return [dict(page=task['page'], crop_box=list(c['bbox'])) for c in candidates]
         if task['visual_candidates']['kind']=='furniture':
             return [dict(page=task['page'],crop_box=[0.,0.,1.,1.])]
         focused=[]
@@ -572,6 +580,16 @@ def _run(document, prepared, folder, **options):
     initial_calls = len(attempts)
     backend_unavailable = False
     for task in tasks:
+        if task['kind'] == 'ocr_phrase_loop':
+            pending.append(dict(task_id=task['task_id'], source_ids=task['source_ids'],
+                                status='local_review_required',
+                                reason='No verified crop was prepared for this OCR loop. Preserve the source and keep this finding open.'))
+            continue
+        if (task.get('visual_candidates', {}).get('kind') == 'facsimile' and
+                (not options.get('local_queue') or protocol is None or task['task_id'] in options['manual_decisions'])):
+            pending.append(dict(task_id=task['task_id'], source_ids=task['source_ids'], status='local_review_required',
+                                reason='An extreme OCR loop requires a local visual classification of this original region.'))
+            continue
         context = [b for b in blocks if b["page"] in task["pages"]]
         prompt = protocol.prompt(task, blocks) if protocol is not None else _prompt(task, blocks)
         manual = options["manual_decisions"].get(task["task_id"])

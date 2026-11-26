@@ -24,6 +24,8 @@ KINDS = {
     "contents_like_page": "疑似目录页结构",
     "embedded_heading": "正文引文被当作标题的疑点",
     "dialogue_heading": "对话问句被当作标题的疑点",
+    "visual_facsimile": "短语极端循环，需看原图确认是否为手写影印件",
+    "ocr_phrase_loop": "OCR 出现短语极端循环",
 }
 INACTIVE = {"resolved_elsewhere", "duplicate_notice"}
 
@@ -59,7 +61,7 @@ def classify_findings(pending, reviewed, prepared):
         elif status == "new_after_review":
             category = "new_notice"
         elif status in {"low_priority_unreviewed", "unreviewed", "offline_unreviewed", "not_selected",
-                        "budget_exhausted", "input_estimate_budget_exhausted"}:
+                        "budget_exhausted", "input_estimate_budget_exhausted", "local_review_required"}:
             category = "unreviewed"
         else:
             category = "unclassified"

@@ -8,11 +8,19 @@ from engine import epub_content, epub_package, qc
 from engine.v050.document import digest, save_json
 from engine.v050.export import render_book as base_render, configure_pandoc, _validate_images
 from .augment import verify_augmentation
+from .facsimile import prepare_figures
 from .layout import apply_projection
 
 
 def render_book(document, prepared):
-    markdown, navigation, ledger = base_render(document, prepared)
+    replacements, _, figures = prepare_figures(document, prepared)
+    return _render(document, prepared, replacements, figures)
+
+
+def _render(document, prepared, replacements, figures):
+    markdown, navigation, ledger = base_render(document, prepared, facsimiles=replacements)
+    if figures:
+        ledger["facsimiles"] = figures
     augmentation = document.get("augmentation")
     if not augmentation:
         markdown, ledger = apply_projection(document, prepared, markdown, ledger)
@@ -73,13 +81,13 @@ def render_book(document, prepared):
 
 
 def export_book(document, prepared, destination, *, title, author="", make_epub=True):
-    if not document.get("augmentation") and not prepared.get("source_layout"):
+    if not document.get("facsimiles") and not document.get("augmentation") and not prepared.get("source_layout"):
         from engine.v050.export import export_book as original_export
         return original_export(document, prepared, destination, title=title, author=author, make_epub=make_epub)
     destination = Path(destination).resolve()
     destination.mkdir(parents=True, exist_ok=True)
-    markdown, navigation, ledger = render_book(document, prepared)
-    _validate_images(markdown, document)
+    replacements, figure_assets, figures = prepare_figures(document, prepared)
+    markdown, navigation, ledger = _render(document, prepared, replacements, figures)
     assets = Path(document["assets_root"]).resolve()
     for relative, expected in document["input_hashes"].get("assets", {}).items():
         source, target = (assets / relative).resolve(), (destination / relative).resolve()
@@ -87,6 +95,15 @@ def export_book(document, prepared, destination, *, title, author="", make_epub=
             raise ValueError("derived export original asset mismatch")
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
+    asset_hashes = document["input_hashes"].get("assets", {}).copy()
+    for relative, data in figure_assets.items():
+        target = (destination / relative).resolve()
+        if relative in asset_hashes or not target.is_relative_to(destination):
+            raise ValueError("facsimile asset collides with an existing resource or escapes output")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        asset_hashes[relative] = digest(data)
+    _validate_images(markdown, dict(assets_root=destination, input_hashes=dict(assets=asset_hashes)))
     md = destination / "book.md"
     md.write_text(markdown, encoding="utf-8", newline="")
     save_json(destination / "book.sources.json", ledger)

@@ -6,9 +6,11 @@ is used as a selector. Detection remains independent of model answers.
 import copy
 import statistics
 import re
+from collections import Counter
 from PIL import Image, ImageDraw
 from engine.v050.document import canonical, digest
 from engine.v050.paragraphs import _index_pages
+from .phrase_loops import facsimile_candidates
 
 POLICY = "raster_structure_candidates_v3"
 
@@ -198,6 +200,8 @@ def detect(document, prepared):
         for sid in issue['source_ids']:
             by_page.setdefault(sources[sid]['page'],set()).add(sid)
     measurements={}
+    loops = {i['source_ids'][0]: i['loop_evidence'] for i in prepared['issues']
+             if i['kind'] == 'ocr_phrase_loop'}
     witnesses=folio_witnesses(prepared['blocks'])
     result.update(boundaries={}, embedded_folios=[])
     established_headers=[b for b in prepared['blocks'] if b.get('omitted') and b.get('bbox')
@@ -206,6 +210,7 @@ def detect(document, prepared):
         for page in range(len(pdf)):
             mask=_mask(pdf[page])
             rows=pages.get(page,[])
+            facsimiles=facsimile_candidates(pdf[page], rows, loops) if loops else []
             folios=embedded_folios(page,rows,mask,witnesses)
             if page in by_page:
                 measurements.update(boundary_measurements(rows,mask,by_page[page],folios))
@@ -230,8 +235,9 @@ def detect(document, prepared):
                 separator=header_separator(by_id[c['source_id']],rows,mask,established_headers)
                 if separator:
                     c['header_separator']=separator
-            if paragraphs or missing or furniture:
-                result['pages'].append(dict(page=page, paragraph=paragraphs, missing=missing,furniture=furniture))
+            if paragraphs or missing or furniture or facsimiles:
+                result['pages'].append(dict(page=page, paragraph=paragraphs, missing=missing,
+                                            furniture=furniture, facsimile=facsimiles))
     for issue in pairs:
         left,right=sorted((sources[s] for s in issue['source_ids']), key=lambda b:b['page'])
         if right['page']!=left['page']+1:
@@ -251,6 +257,19 @@ def nominate(prepared, inventory):
         if issue['issue_id'] in inventory.get('boundaries',{}):
             issue['printed_boundary']=inventory['boundaries'][issue['issue_id']]
     for page in inventory['pages']:
+        for item in page.get('facsimile', []):
+            ids = item['source_ids']
+            # Upgrade the text-only signal(s) to one focused task for the
+            # connected patch. Missing geometry retains the original issue.
+            raw_ids = [i['issue_id'] for i in result['issues']
+                       if i['kind'] == 'ocr_phrase_loop' and i['source_ids'][0] in ids]
+            result['issues'] = [i for i in result['issues'] if i['issue_id'] not in raw_ids]
+            issue = dict(kind='visual_facsimile', page=page['page'], source_ids=ids, severity='high',
+                         raw_loop_issue_ids=raw_ids,
+                         reason='Extreme consecutive OCR phrase repetition; classify this original image region.',
+                         visual_candidates=dict(kind='facsimile', items=[item], policy='phrase_loop_region_v1'))
+            issue['issue_id'] = digest(canonical(issue))[:20]
+            result['issues'].append(issue)
         for kind, candidates in [('paragraph',page['paragraph']),('missing',page['missing']),('furniture',page.get('furniture',[]))]:
             if not candidates:
                 continue
@@ -263,4 +282,7 @@ def nominate(prepared, inventory):
                 issue['issue_id']=digest(canonical(issue))[:20]
                 result['issues'].append(issue)
     result['stats']['visual_candidate_pages']=len(inventory['pages'])
+    result['stats'].update(issues=len(result['issues']),
+                           issue_kinds=dict(Counter(i['kind'] for i in result['issues'])),
+                           issue_severity=dict(Counter(i['severity'] for i in result['issues'])))
     return result

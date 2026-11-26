@@ -23,6 +23,7 @@ from .runtime_review import RuntimeProtocol, FURNITURE_POLICY
 from . import __version__
 from .local import normalize_passes, prepare
 from .visual_candidates import detect, nominate
+from .phrase_loops import record_loops
 from .reporting import classify_findings, write_findings
 
 
@@ -274,7 +275,7 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
             save_json(receipt, report)
             save_json(artifacts / "job.json", report)
             stage = time.monotonic()
-            automatic = prepare(document, selected)
+            automatic = record_loops(prepare(document, selected))
             if visual_detection:
                 inventory = detect(document, automatic)
                 save_json(artifacts / 'visual-candidates.json', inventory)
@@ -345,6 +346,7 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
                 combined = dict(blocks=reviewed["blocks"], operations=history["reviewed"]["operations"] + reviewed["operations"])
                 prepared = _after_review(document, selected, combined, layout_receipt)
             seen_issues = {issue['issue_id'] for issue in automatic['issues']}
+            seen_issues.update(raw_id for issue in automatic['issues'] for raw_id in issue.get('raw_loop_issue_ids', []))
             # Recompute the contents-page question after targeted insertions. Reuse the
             # same attempt directory and cumulative budgets for newly detected issues.
             if defer_contents:

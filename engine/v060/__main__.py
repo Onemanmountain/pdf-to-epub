@@ -10,7 +10,7 @@ from .review_config import resolve_review
 from . import __version__
 
 
-RUNTIME_CONTRACT = Path(__file__).resolve().parents[2] / "docs" / "V063_RUNTIME_CONTRACT.md"
+RUNTIME_CONTRACT = Path(__file__).resolve().parents[2] / "docs" / "V064_RUNTIME_CONTRACT.md"
 
 
 def result_summary(report, outdir):

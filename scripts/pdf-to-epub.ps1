@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  pdf-to-epub v0.6.3：MinerU 初稿、本地规则、本地 Qwen 定向复核。
+  pdf-to-epub v0.6.4：MinerU 初稿、本地规则、本地 Qwen 定向复核。
 .DESCRIPTION
   统一入口 engine 的薄启动器，默认按 review_config.json 使用本地 Ollama；EngineVersion=v050 可回退。
   不自动启动服务或下载模型；外部复核须手动启用配置文件。已有解析可复用；仅 PDF 时先
