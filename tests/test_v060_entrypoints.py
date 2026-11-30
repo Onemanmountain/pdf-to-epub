@@ -77,16 +77,12 @@ class DailyEntryPointTests(unittest.TestCase):
 
     def test_budgeted_nous_transport_and_scopes_reach_runtime_without_request(self):
         with tempfile.TemporaryDirectory() as tmp:
-            python = Path(tmp) / 'python stub.exe'
-            python.write_bytes(b'identity-only')
             pdf = Path(tmp) / 'original input.pdf'
             pdf.write_bytes(b'not-parsed-or-rendered-in-mocked-run')
-            client = types.SimpleNamespace(root=Path(tmp), python=python, timeout=180)
             config = Path(tmp) / 'review-config.json'
             configuration(config, provider='nous', enabled=True)
-            module = types.SimpleNamespace(NousVisionClient=lambda **kwargs: client)
-            with patch.dict(sys.modules, {'engine.nous_vision': module}), \
-                    patch('engine.v050.review.NousAdapter', return_value='stub-callback'), \
+            with patch.object(cli, 'OpenAICompatClient', autospec=True) as client, \
+                    patch.object(cli, 'CloudReviewAdapter', autospec=True) as adapter, \
                     patch.object(cli, 'run', return_value=report()) as run, contextlib.redirect_stdout(io.StringIO()):
                 cli.main(['--input', tmp, '--pdf', str(pdf), '--outdir', str(Path(tmp).with_name(Path(tmp).name + '-result')),
                           '--review', 'nous', '--review-config', str(config), '--max-calls', '2', '--output-token-budget', '4096',
@@ -94,13 +90,18 @@ class DailyEntryPointTests(unittest.TestCase):
                           '--model', 'test/model', '--review-page', '2', '--review-boundary', '3',
                           '--resume-implementation-update'])
             args = run.call_args.kwargs
-            self.assertEqual(args['callback'], 'stub-callback')
+            self.assertIs(args['callback'], adapter.return_value)
             self.assertEqual((args['max_calls'], args['max_output_tokens'], args['max_input_tokens'],
                               args['per_call_output_tokens']), (2, 4096, 9000, 1024))
             self.assertEqual((args['review_pages'], args['review_boundaries']), ([1], [2]))
             self.assertEqual(args['model'], 'test/model')
             self.assertTrue(args['resume_implementation_update'])
-            self.assertEqual(args['transport_identity']['python'], str(python))
+            self.assertIs(args['transport_identity'], adapter.return_value.transport_identity.return_value)
+            self.assertEqual(client.call_args.kwargs['provider'], 'nous')
+            self.assertEqual(client.call_args.kwargs['model'], 'test/model')
+            self.assertIsNone(args['toc_callback'])
+            client.return_value.chat_text.assert_not_called()
+            adapter.return_value.assert_not_called()
             self.assertEqual(args['pdf'], str(pdf))
 
     def test_implementation_resume_pdf_only_rejected_before_ingest_or_client(self):

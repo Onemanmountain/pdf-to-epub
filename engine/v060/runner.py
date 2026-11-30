@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from collections import Counter
 import hashlib
 from datetime import datetime, timezone
 import importlib.metadata
@@ -10,6 +11,7 @@ from pathlib import Path
 import shutil
 import sys
 import time
+from typing import Any
 
 from engine import epub_content, epub_package, qc  # actual packaging dependencies, inventoried before execution
 from engine.v050.document import canonical, digest, directory_lock, load_document, save_json
@@ -25,6 +27,10 @@ from .local import normalize_passes, prepare
 from .visual_candidates import detect, nominate
 from .phrase_loops import record_loops
 from .reporting import classify_findings, write_findings
+from .toc_planner import plan_book_toc
+
+
+TOC_OUTPUT_TOKENS = 8192
 
 
 def _file_digest(path):
@@ -106,11 +112,14 @@ def _snapshot_implementation_update(out, artifacts, previous_bytes, previous, cu
                 previous_identity_sha256=digest(canonical(previous)), changes=changes)
 
 
-def _after_review(document, passes, reviewed, layout_decisions=None):
+def _after_review(document, passes, reviewed, layout_decisions=None, *, base_structure_overrides=None):
     changed = copy.deepcopy(document)
     edits = {b["source_id"]: b for b in reviewed["blocks"]}
     changed["blocks"] = [dict(b, text=edits.get(b["source_id"], b)["text"]) for b in document["blocks"]]
-    overrides = {b["source_id"]: dict(join_previous=False) for b in document["blocks"] if b.get("origin") == "runtime_model"}
+    overrides = copy.deepcopy(base_structure_overrides or {})
+    for block in document["blocks"]:
+        if block.get("origin") == "runtime_model":
+            overrides.setdefault(block["source_id"], {})["join_previous"] = False
     for op in reviewed["operations"]:
         if op.get("kind") == "review_structure":
             change = overrides.setdefault(op["source_id"], {})
@@ -151,19 +160,79 @@ def review_costs(usage, initial_calls, transport):
     transport = transport or {}
     provider = transport.get("provider")
     local = provider == "ollama" and transport.get("locality") == "local"
-    external = provider == "nous" or transport.get("adapter") == "engine.v050.review.NousAdapter"
+    external = provider in {"nous", "openai_compat"} or transport.get("adapter") in {
+        "engine.v050.review.NousAdapter", "engine.v060.cloud_client.CloudReviewAdapter"}
     calls, new_calls = usage["calls"], usage["calls"] - initial_calls
     return dict(model_calls=calls, new_model_calls=new_calls,
         local_model_calls=calls if local else 0, new_local_model_calls=new_calls if local else 0,
         external_api_calls=calls if external else 0, new_external_api_calls=new_calls if external else 0,
         unclassified_model_calls=0 if local or external else calls,
         project_api_calls=calls, new_project_api_calls=new_calls,
-        project_api_calls_definition="Legacy counter of all review model requests, including local inference.",
+        project_api_calls_definition="Legacy counter of all model requests, including local inference.",
         known_tokens=usage["input_tokens"] + usage["output_tokens"], unknown_usage_calls=usage["unknown_usage_calls"],
         failed_calls=usage["failed_calls"], reserved_output_tokens=usage["reserved_output_tokens"],
         request_duration_seconds=usage["duration_seconds"], unknown_duration_calls=usage["unknown_duration_calls"],
         project_api_cost=0 if local or not calls else "unknown",
         local_compute_cost="unknown" if local and calls else 0)
+
+
+def _resolve_toc_issues(prepared, events):
+    if not events:
+        return
+    prepared["issues"] = [i for i in prepared["issues"] if i["issue_id"] not in events]
+    prepared["operations"].extend(events.values())
+    issues = prepared["issues"]
+    prepared["stats"].update(issues=len(issues), operations=len(prepared["operations"]),
+        issue_kinds=dict(Counter(i["kind"] for i in issues)), issue_severity=dict(Counter(i["severity"] for i in issues)))
+
+
+def _review_usage(folder):
+    """Account for readable receipts even if another receipt cannot be read."""
+    paid, errors = [], []
+    for path in sorted(folder.glob("*.json")):
+        try:
+            row = json.loads(path.read_text(encoding="utf-8"))
+            _stats([row], 0)  # Also reject well-formed JSON with an invalid receipt shape.
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+            errors.append(dict(file=path.name, error=type(exc).__name__))
+        else:
+            paid.append(row)
+    usage = _stats(paid, 0)
+    for key in ("calls", "unknown_usage_calls", "unknown_duration_calls"):
+        usage[key] += len(errors)
+    return usage, errors
+
+
+def _toc_costs(costs, stage, new_call, transport):
+    planned = int(bool(stage) and stage["status"] != "skipped_no_candidates")
+    retries = len(stage.get("transport_retries", ()))
+    calls = planned + retries
+    new_call = calls if new_call else 0
+    raw = stage.get("usage") or {}
+    incoming, outgoing = (raw.get(k) for k in ("input_tokens", "output_tokens"))
+    tokens = sum(n for n in (incoming, outgoing) if type(n) is int and n >= 0)
+    elapsed = stage.get("elapsed_seconds", 0.0)
+    failed = retries + int(stage.get("status") in {"call_failed", "invalid_json", "invalid_plan"})
+    costs.update(global_toc_calls=calls, new_global_toc_calls=new_call, global_toc_tokens=tokens,
+                 global_toc_input_tokens=incoming if calls else 0, global_toc_output_tokens=outgoing if calls else 0,
+                 global_toc_elapsed_seconds=elapsed, global_toc_failed_calls=failed, global_toc_retries=retries)
+    if not calls:
+        return
+    # The planner is an external callback unless the caller identifies local inference.
+    scope = "local_model" if (transport or {}).get("locality") == "local" else "external_api"
+    costs[scope + "_calls"] += calls
+    costs["new_" + scope + "_calls"] += new_call
+    for key in ("model_calls", "project_api_calls"):
+        costs[key] += calls
+        costs["new_" + key] += new_call
+    costs["known_tokens"] += tokens
+    costs["unknown_usage_calls"] += retries + int(incoming is None or outgoing is None)
+    costs["request_duration_seconds"] += elapsed
+    costs["failed_calls"] += failed
+    if scope == "external_api":
+        costs["project_api_cost"] = "unknown"
+    else:
+        costs["local_compute_cost"] = "unknown"
 
 
 def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
@@ -173,7 +242,7 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
         transport_identity=None, augmentation=None, augmentation_sha256=None,
         legacy_dir=None, legacy_manual=None, legacy_seed=None, ingest_receipt=None,
         layout_decisions=None, layout_decisions_sha256=None, runtime_review=True, visual_detection=False,
-        resume_implementation_update=False):
+        resume_implementation_update=False, toc_callback=None, global_toc=False, normalize_punctuation=False):
     """Opt-in local pipeline; external review retains the original explicit budgets."""
     started = time.monotonic()
     out, source_root = Path(outdir).resolve(), Path(folder).resolve()
@@ -183,10 +252,10 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
         attempts = out / "attempts"
         attempts.mkdir(exist_ok=True)
         number = len(list(attempts.glob("*.json"))) + 1
-        initial_paid_calls = len(list((out / "review/attempts").glob("*.json")))
+        initial_paid_calls = _review_usage(out / "review/attempts")[0]["calls"]
         attempt_path = attempts / f"{number:06d}.json"
         artifacts = attempts / f"{number:06d}-artifacts"
-        attempt = dict(status="started", started_utc=datetime.now(timezone.utc).isoformat(), artifacts=str(artifacts),
+        attempt: dict[str, Any] = dict(status="started", started_utc=datetime.now(timezone.utc).isoformat(), artifacts=str(artifacts),
                        invocation=dict(input_folder=str(source_root), title=title, author=author,
                                        passes=list(passes) if not isinstance(passes, str) else passes),
                        costs=dict(new_ocr_calls=0, new_project_api_calls=0, known_tokens=0,
@@ -197,7 +266,7 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
                 ingest_elapsed_seconds=ingest_receipt.get("elapsed_seconds", "unknown"),
                 ingest_resource_cost=ingest_receipt.get("resource_cost", "unknown"))
         save_json(attempt_path, attempt)
-        report = None
+        report, toc_stage, new_toc_call = None, {}, 0
         try:
             selected = normalize_passes(passes)
             contract_path = Path(contract).resolve()
@@ -227,7 +296,15 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
             pandoc = configure_pandoc() if make_epub else None
             if pandoc:
                 pandoc["sha256"] = _file_digest(pandoc["path"])
-            config = dict(title=title, author=author, passes=list(selected), make_epub=make_epub,
+            receipt = out / "job.json"
+            previous_bytes = receipt.read_bytes() if receipt.exists() else None
+            previous_job = json.loads(previous_bytes) if previous_bytes is not None else {}
+            previous_identity = previous_job.get("identity")
+            use_toc = bool(global_toc and toc_callback is not None and not resume_implementation_update)
+            if resume_implementation_update and previous_identity:
+                # Retain the identity of a saved plan without allowing new text requests.
+                use_toc = previous_identity["configuration"].get("global_toc", False)
+            config: dict[str, Any] = dict(title=title, author=author, passes=list(selected), make_epub=make_epub,
                           visual_detection=visual_detection,
                           sample_pages=sample_pages, seed=seed, model=model, max_calls=max_calls,
                           max_output_tokens=max_output_tokens, max_input_tokens=max_input_tokens,
@@ -243,17 +320,18 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
                           ingest_identity=dict(input_folder=ingest_receipt["input_folder"],
                               parse_receipt_sha256=digest(Path(ingest_receipt["parse_receipt"]).read_bytes())) if ingest_receipt else None,
                           manual_decisions_sha256=digest(canonical(manual_decisions or {})))
+            if use_toc:
+                config["global_toc"] = True
+            if normalize_punctuation:
+                config["normalize_punctuation"] = True
             identity = dict(contract="v060_runtime_pipeline_v1" if runtime_review else "v060_offline_experiment_v1", input_digest=document["input_digest"],
                             input_hashes=document["input_hashes"], acceptance_contract=contract_info,
                             configuration=config, configuration_sha256=digest(canonical(config)),
                             dependencies=dependencies, pandoc=pandoc)
-            receipt = out / "job.json"
             migration = None
             if type(resume_implementation_update) is not bool:
                 raise ValueError("resume_implementation_update must be boolean")
-            if receipt.exists():
-                previous_bytes = receipt.read_bytes()
-                previous_identity = json.loads(previous_bytes).get("identity")
+            if previous_bytes is not None:
                 if previous_identity != identity:
                     if not resume_implementation_update:
                         raise ValueError("experiment directory identity differs; use a separate variant/configuration directory")
@@ -276,17 +354,53 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
             save_json(artifacts / "job.json", report)
             stage = time.monotonic()
             automatic = record_loops(prepare(document, selected))
+            local_elapsed = time.monotonic() - stage
+            toc_overrides, toc_events = {}, {}
+            if use_toc:
+                toc_path = artifacts / "toc-plan.json"
+                saved_toc = previous_job.get("artifacts", {}).get("toc_plan")
+                if saved_toc:
+                    toc_result = json.loads(Path(saved_toc).read_text(encoding="utf-8"))
+                elif resume_implementation_update:
+                    raise ValueError("implementation update requires the saved global TOC plan")
+                else:
+                    toc_result = plan_book_toc(document, automatic, toc_callback, title=title, author=author,
+                                               max_output_tokens=TOC_OUTPUT_TOKENS)
+                    new_toc_call = int(toc_result["report"]["status"] != "skipped_no_candidates")
+                toc_stage = toc_result["report"]
+                report["stages"]["global_toc"] = toc_stage
+                save_json(toc_path, toc_result)
+                report["artifacts"]["toc_plan"] = str(toc_path)
+                save_json(receipt, report)
+                stage = time.monotonic()
+                toc_overrides = toc_result["overrides"]
+                resolved = set(toc_result["resolved_issue_ids"])
+                toc_events = {i["issue_id"]: dict(op="global_toc_resolved", origin="global_toc", issue_id=i["issue_id"],
+                    page=i["page"], source_ids=i["source_ids"]) for i in automatic["issues"] if i["issue_id"] in resolved}
+                if toc_overrides:
+                    automatic = record_loops(prepare(document, selected, structure_overrides=toc_overrides))
+                _resolve_toc_issues(automatic, toc_events)
+            else:
+                stage = time.monotonic()
             if visual_detection:
                 inventory = detect(document, automatic)
                 save_json(artifacts / 'visual-candidates.json', inventory)
+                uncompressed = nominate(automatic, inventory, compress_boundaries=False)
                 automatic = nominate(automatic, inventory)
+                def task_counts(plan):
+                    tasks = plan_tasks(document, plan, sample_pages, seed, include_low=True,
+                                       review_pages=review_pages, review_boundaries=review_boundaries)
+                    return dict(Counter(t["kind"] for t in tasks))
+                report["queue_compression"] = dict(before=task_counts(uncompressed), after=task_counts(automatic))
             save_json(artifacts / "automatic-plan.json", automatic)
-            report["stages"]["local"] = dict(elapsed_seconds=time.monotonic() - stage, **automatic["stats"])
+            report["stages"]["local"] = dict(elapsed_seconds=local_elapsed + time.monotonic() - stage, **automatic["stats"])
             history = None
             if legacy_dir:
                 stage = time.monotonic()
                 history = replay(original, automatic, legacy_dir, legacy_manual, artifacts / "legacy", seed=legacy_seed)
-                automatic = _after_review(document, selected, history["reviewed"]) if history["reviewed"]["operations"] else automatic
+                if history["reviewed"]["operations"]:
+                    automatic = _after_review(document, selected, history["reviewed"], base_structure_overrides=toc_overrides)
+                    _resolve_toc_issues(automatic, toc_events)
                 report["stages"]["legacy"] = dict(elapsed_seconds=time.monotonic() - stage,
                     classification=history["classification"], model_calls=0, historical_human_cost="unknown")
             if layout_receipt:
@@ -309,11 +423,13 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
             # historical coverage, including uncertain/rejected new responses.
             eligible -= requested_ids | current_manual_ids
             selected_tasks = set(task_ids) if task_ids is not None else None
-            local_queue = (transport_identity or {}).get('provider') == 'ollama' and (transport_identity or {}).get('locality') == 'local'
-            defer_contents = local_queue and task_ids is None and not history
+            transport = transport_identity or {}
+            full_queue = bool(transport.get("supports_full_queue")) or (
+                transport.get("provider") == "ollama" and transport.get("locality") == "local")
+            defer_contents = full_queue and task_ids is None and not history
             if eligible:
                 selected_tasks = (selected_tasks if selected_tasks is not None else {t["task_id"] for t in current_tasks
-                    if local_queue or t.get("severity") != "low"} | requested_ids | current_manual_ids) - eligible
+                    if full_queue or t.get("severity") != "low"} | requested_ids | current_manual_ids) - eligible
             runtime = RuntimeProtocol(document, out / "review", layout_receipt) if runtime_review else None
             reviewed = run_review(document, automatic, out / "review", model=model,
                                   callback=None if resume_implementation_update else callback,
@@ -321,7 +437,7 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
                                   per_call_output_tokens=per_call_output_tokens, sample_pages=sample_pages, seed=seed,
                                   manual_decisions=manual_decisions, task_ids=selected_tasks, image_loader=image_loader,
                                   review_pages=review_pages, review_boundaries=review_boundaries, protocol=runtime,
-                                  preserve_attempt_receipts=resume_implementation_update, local_queue=local_queue,
+                                  preserve_attempt_receipts=resume_implementation_update, local_queue=full_queue,
                                   defer_contents=defer_contents)
             reviewed["pending"] = [item for item in reviewed["pending"] if item.get("task_id") not in eligible]
             reviewed["stats"]["pending_units"] = len(reviewed["pending"])
@@ -341,10 +457,14 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
                 reviewed["source_layout"] = layout_receipt
             save_json(artifacts / "review-result.json", reviewed)
             report["stages"]["review"] = dict(elapsed_seconds=time.monotonic() - stage, **reviewed["stats"])
-            prepared = _after_review(document, selected, reviewed, layout_receipt) if reviewed["operations"] or runtime_summary["layout_sources"] or runtime_summary["added_sources"] else automatic
+            prepared = automatic
+            if reviewed["operations"] or runtime_summary["layout_sources"] or runtime_summary["added_sources"]:
+                prepared = _after_review(document, selected, reviewed, layout_receipt, base_structure_overrides=toc_overrides)
             if history and reviewed["operations"]:
                 combined = dict(blocks=reviewed["blocks"], operations=history["reviewed"]["operations"] + reviewed["operations"])
-                prepared = _after_review(document, selected, combined, layout_receipt)
+                prepared = _after_review(document, selected, combined, layout_receipt, base_structure_overrides=toc_overrides)
+            if prepared is not automatic:
+                _resolve_toc_issues(prepared, toc_events)
             seen_issues = {issue['issue_id'] for issue in automatic['issues']}
             seen_issues.update(raw_id for issue in automatic['issues'] for raw_id in issue.get('raw_loop_issue_ids', []))
             # Recompute the contents-page question after targeted insertions. Reuse the
@@ -371,7 +491,8 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
                         reviewed[field].extend(x for x in follow[field] if x['task_id'] in follow_ids)
                     reviewed['blocks'] = follow['blocks']
                     if follow['operations']:
-                        prepared = _after_review(document, selected, reviewed, layout_receipt)
+                        prepared = _after_review(document, selected, reviewed, layout_receipt, base_structure_overrides=toc_overrides)
+                        _resolve_toc_issues(prepared, toc_events)
                     for field in ('calls','failed_calls','duration_seconds','reserved_output_tokens','input_tokens','output_tokens','estimated_input_tokens','unknown_usage_calls'):
                         if field in follow['stats']: reviewed['stats'][field] = follow['stats'][field]
                     for field in ('new_calls','cache_hits','confirmed_units'):
@@ -388,7 +509,8 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
                 prepared['embedded_folios']={f['source_id']:f for f in inventory.get('embedded_folios',[])}
             save_json(artifacts / "final-plan.json", prepared)
             stage = time.monotonic()
-            output = export_book(document, prepared, artifacts / "output", title=title, author=author, make_epub=make_epub)
+            output = export_book(document, prepared, artifacts / "output", title=title, author=author, make_epub=make_epub,
+                                 normalize_punctuation=normalize_punctuation)
             report["stages"]["export"] = dict(elapsed_seconds=time.monotonic() - stage)
             # Detect input, actual implementation/dependency or contract changes during a run.
             if load_document(folder, pdf)["input_digest"] != original["input_digest"]:
@@ -409,11 +531,12 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
                 raise ValueError("Pandoc changed during experiment")
             origins = CounterOrigin(reviewed["decisions"])
             assisted = bool(manual_decisions or augmentation or legacy_dir or layout_decisions)
-            model_execution = bool(reviewed["stats"]["calls"] or origins["model"])
+            model_execution = bool(reviewed["stats"]["calls"] or origins["model"] or
+                                   toc_stage and toc_stage["status"] != "skipped_no_candidates")
             pending = list(reviewed["pending"])
             if history:
                 pending.extend(history["pending"])
-            original_issues = {issue["issue_id"] for issue in automatic["issues"]}
+
             pending.extend(dict(**issue, status="new_after_review") for issue in prepared["issues"]
                            if issue["issue_id"] not in seen_issues)
             findings = classify_findings(pending, reviewed, prepared)
@@ -450,11 +573,16 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
                 report.update(status=attempt["status"], error=attempt["error"])
             raise
         finally:
-            paid = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((out / "review/attempts").glob("*.json"))]
-            usage = _stats(paid, 0)
+            usage, ledger_errors = _review_usage(out / "review/attempts")
             attempt["costs"].update(review_costs(usage, initial_paid_calls, transport_identity))
+            _toc_costs(attempt["costs"], toc_stage, new_toc_call, transport_identity)
+            if ledger_errors:
+                attempt["review_ledger_errors"] = ledger_errors
             attempt["elapsed_seconds"] = time.monotonic() - started
             if report is not None:
+                report["costs"] = attempt["costs"]
+                if ledger_errors:
+                    report["review_ledger_errors"] = ledger_errors
                 report["elapsed_seconds"] = attempt["elapsed_seconds"]
                 save_json(out / "job.json", report)
                 save_json(artifacts / "job.json", report)

@@ -178,7 +178,17 @@ def resolve_high_confidence_boundaries(prepared, inventory):
                              and INDEX_ENTRY.fullmatch(li))):
                     relation, evidence = 'separate', dict(index_pages=sorted(confirmed_index_pages))
             else:
-                relation = boundary_evidence(left, right, evidence.get('previous'), evidence.get('following'))
+                a, b = evidence.get('previous'), evidence.get('following')
+                relation = boundary_evidence(left, right, a, b)
+                if (relation is None and a and b and left['text'].rstrip().endswith((',', '，'))
+                        and min(a['reference_lines'], b['reference_lines']) >= 3
+                        and a['last_shortfall'] >= 8 and 1.7 <= b['first_indent'] <= 2.8
+                        and b['indented_starts'] >= 2
+                        and abs((a['margin_right']-a['margin_left'])-(b['margin_right']-b['margin_left'])) <= .03
+                        and abs(a['glyph_height']/max(1, b['glyph_height']) - 1) <= .1):
+                    # Strong printed indentation and a line shorter by eight
+                    # glyphs can mark a new paragraph even after a comma.
+                    relation = 'separate'
         if relation:
             right['join_previous'] = relation == 'join'
             right.pop('join_separator', None)

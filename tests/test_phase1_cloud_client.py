@@ -111,6 +111,7 @@ class CloudClientTests(unittest.TestCase):
         self.open.assert_not_called()
 
     def test_http_redirect_rate_limit_timeout_connection_and_invalid_json(self):
+        self.client.max_retries = 0  # Isolate the one-attempt wire error mapping.
         for status in (302, 429):
             headers = Message()
             headers["Location"] = "https://other.invalid"
@@ -131,6 +132,53 @@ class CloudClientTests(unittest.TestCase):
                 self.assertEqual(caught.exception.kind, kind)
         self.assertEqual(self.open.call_count, 5)
 
+    def test_transient_retry_recovers_with_one_backoff_and_same_payload(self):
+        for failure in (URLError(TimeoutError()), URLError('connection reset'),
+                        *(HTTPError('https://example.invalid/v1', n, 'error', Message(), io.BytesIO())
+                          for n in (429, 502, 503, 504))):
+            with self.subTest(failure=type(failure)), patch('engine.v060.cloud_client.time.sleep') as sleep, \
+                    patch('engine.v060.cloud_client.time.monotonic', side_effect=[10, 14]):
+                self.open.reset_mock()
+                self.open.side_effect = [failure, io.BytesIO(json.dumps(completion()).encode())]
+                result = self.client.chat_text('test retry')
+                self.assertEqual(self.open.call_count, 2)
+                first, second = [c.args[0] for c in self.open.call_args_list]
+                self.assertEqual((first.full_url, first.data), (second.full_url, second.data))
+                self.assertEqual(result['elapsed_seconds'], 4)
+                self.assertEqual(len(result['transport_retries']), 1)
+                sleep.assert_called_once_with(3)
+
+    def test_retry_exhaustion_and_nontransient_failures(self):
+        for failure, sends, error in [
+            (URLError('reset'), 2, CloudTransportError),
+            (HTTPError('https://example.invalid', 401, 'error', Message(), io.BytesIO()), 1, CloudTransportError),
+            (HTTPError('https://example.invalid', 302, 'redirect', Message(), io.BytesIO()), 1, CloudTransportError),
+            (io.BytesIO(b'{bad json'), 1, CloudTransportError),
+            (io.BytesIO(json.dumps(completion(finish='length')).encode()), 1, ValueError),
+        ]:
+            with self.subTest(failure=type(failure)), patch('engine.v060.cloud_client.time.sleep') as sleep:
+                self.open.reset_mock()
+                self.open.side_effect = [failure] * sends
+                with self.assertRaises(error) as caught:
+                    self.client.chat_text('test failure')
+                self.assertEqual(self.open.call_count, sends)
+                self.assertEqual(sleep.call_count, sends-1)
+                self.assertEqual(len(vars(caught.exception)['review_transport_retries']), sends-1)
+
+    @patch("engine.nous_vision.NousVisionClient", autospec=True)
+    def test_nous_bridge_network_exception_names_use_the_same_retry_policy(self, constructor):
+        client = OpenAICompatClient("nous")
+        send = constructor.return_value._send_once
+        for name, kind in [('RemoteDisconnected', 'connection_error'), ('ConnectionResetError', 'connection_error'),
+                           ('ConnectionAbortedError', 'connection_error'), ('worker_timeout', 'timeout')]:
+            with self.subTest(name=name), patch('engine.v060.cloud_client.time.sleep') as sleep:
+                send.reset_mock()
+                send.side_effect = [NousTransportError(name), completion()]
+                result = client.chat_text('bridge retry test')
+                self.assertEqual(send.call_count, 2)
+                self.assertEqual(result['transport_retries'], [dict(kind=kind, status=None)])
+                sleep.assert_called_once_with(3)
+
     @patch("engine.nous_vision.NousVisionClient", autospec=True)
     def test_nous_uses_existing_bridge_once_and_defaults_to_selected_model(self, constructor):
         constructor.return_value._send_once.return_value = completion()
@@ -142,12 +190,13 @@ class CloudClientTests(unittest.TestCase):
         self.assertEqual(result["request"]["model"], "openai/gpt-6.2-sol")
         self.assertEqual(result["request"]["reasoning_effort"], "low")
         constructor.return_value._send_once.side_effect = NousTransportError("http_error", 429, "3")
-        with self.assertRaises(CloudTransportError) as caught:
+        with patch('engine.v060.cloud_client.time.sleep') as sleep, self.assertRaises(CloudTransportError) as caught:
             client.chat_text("prompt", model="custom", reasoning_effort="none")
         self.assertEqual(caught.exception.status, 429)
         self.assertEqual(vars(caught.exception)["review_request"]["model"], "custom")
         self.assertNotIn("reasoning_effort", vars(caught.exception)["review_request"])
-        self.assertEqual(constructor.return_value._send_once.call_count, 2)
+        self.assertEqual(constructor.return_value._send_once.call_count, 3)
+        sleep.assert_called_once_with(3)
         self.open.assert_not_called()
 
     def test_visual_noncompact_resize_order_and_stats(self):
@@ -249,6 +298,34 @@ class CloudClientTests(unittest.TestCase):
         self.assertEqual((result["stats"]["input_tokens"], result["stats"]["output_tokens"]), (19, 7))
         self.assertEqual(receipt["status"], "completed")
         self.assertEqual(receipt["provider_request"]["model"], adapter.model)
+
+    def test_paid_visual_retry_is_reserved_and_counted_without_bypassing_budget(self):
+        adapter = CloudReviewAdapter(self.client)
+        for budget in (1, 2):
+            with self.subTest(budget=budget), tempfile.TemporaryDirectory() as tmp, \
+                    patch('engine.v060.cloud_client.time.sleep') as sleep:
+                out = Path(tmp) / 'review'
+                path = out / 'attempts/000001.json'
+                document = dict(pdf='unused.pdf', input_digest='test', page_count=1)
+                prepared = dict(blocks=[dict(source_id='s', page=0, order=0, kind='text', role='body', text='甲', bbox=[.1,.1,.9,.9])],
+                                issues=[dict(issue_id='i', kind='suspicious_glyph', page=0, source_ids=['s'], severity='high', reason='test')])
+                answer = dict(checked=[0], decisions=[], systemic=None, source_layouts=[], source_additions=[])
+                self.open.reset_mock()
+                self.open.side_effect = [URLError('reset'), io.BytesIO(json.dumps(completion(json.dumps(answer))).encode())]
+                sleep.side_effect = lambda _: self.assertEqual(len(json.loads(path.read_bytes())['transport_retries']), 1)
+                args: dict[str, Any] = dict(callback=adapter, model=adapter.model, sample_pages=0, max_calls=budget,
+                    max_output_tokens=48, per_call_output_tokens=24,
+                    image_loader=lambda document, task: [dict(png(), page=0, width=4, height=8)])
+                result = run_review(document, prepared, out, **args)
+                self.assertEqual(self.open.call_count, budget)
+                self.assertEqual(result['stats']['calls'], budget)
+                self.assertEqual(result['stats']['reserved_output_tokens'], budget*24)
+                self.assertEqual(result['stats']['failed_calls'], 1)
+                self.assertEqual(result['stats']['unknown_usage_calls'], 1)
+                self.assertEqual(result['stats']['confirmed_units'], budget-1)
+                replay = run_review(document, prepared, out, **args)
+                self.assertEqual(replay['stats']['new_calls'], 0)
+                self.assertEqual(self.open.call_count, budget)
 
 
 class CloudConfigTests(unittest.TestCase):

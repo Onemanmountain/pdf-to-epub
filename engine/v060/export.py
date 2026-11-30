@@ -1,4 +1,5 @@
 """Strict v050 projection plus evidence-bound source continuations and paragraph layout."""
+from html import unescape
 from pathlib import Path
 import re
 import shutil
@@ -10,14 +11,36 @@ from engine.v050.export import render_book as base_render, configure_pandoc, _va
 from .augment import verify_augmentation
 from .facsimile import prepare_figures
 from .layout import apply_projection
+from .punctuation import apply_punctuation_to_markdown
 
 
-def render_book(document, prepared):
+def render_book(document, prepared, normalize_punctuation=False):
     replacements, _, figures = prepare_figures(document, prepared)
-    return _render(document, prepared, replacements, figures)
+    return _render(document, prepared, replacements, figures, normalize_punctuation)
 
 
-def _render(document, prepared, replacements, figures):
+def _render(document, prepared, replacements, figures, normalize_punctuation=False):
+    markdown, navigation, ledger = _project(document, prepared, replacements, figures)
+    if normalize_punctuation:
+        markdown, ledger, stats = apply_punctuation_to_markdown(markdown, ledger, prepared)
+        ledger["punctuation_stats"] = stats
+        rows = {row["source_id"]: row for row in ledger["blocks"]}
+        for entry in navigation:
+            sid = entry["source_id"]
+            row = rows[sid]
+            if not row.get("punctuation_changes"):
+                continue
+            heading = markdown[slice(*row["span"])]
+            prefix, suffix = "#" * entry["level"] + " ", " {#src-" + sid[:20] + "}"
+            if not heading.startswith(prefix) or not heading.endswith(suffix):
+                raise ValueError("normalized heading does not match its source projection")
+            # Reverse the base exporter's literal Markdown escaping, not the
+            # punctuation pass: the rebased span is the authoritative title.
+            entry["text"] = unescape(re.sub(r"\\([!-~])", r"\1", heading[len(prefix):-len(suffix)]))
+    return markdown, navigation, ledger
+
+
+def _project(document, prepared, replacements, figures):
     markdown, navigation, ledger = base_render(document, prepared, facsimiles=replacements)
     if figures:
         ledger["facsimiles"] = figures
@@ -80,14 +103,15 @@ def _render(document, prepared, replacements, figures):
     return markdown, navigation, ledger
 
 
-def export_book(document, prepared, destination, *, title, author="", make_epub=True):
-    if not document.get("facsimiles") and not document.get("augmentation") and not prepared.get("source_layout"):
+def export_book(document, prepared, destination, *, title, author="", make_epub=True, normalize_punctuation=False):
+    if not (normalize_punctuation or document.get("facsimiles") or document.get("augmentation")
+            or prepared.get("source_layout")):
         from engine.v050.export import export_book as original_export
         return original_export(document, prepared, destination, title=title, author=author, make_epub=make_epub)
     destination = Path(destination).resolve()
     destination.mkdir(parents=True, exist_ok=True)
     replacements, figure_assets, figures = prepare_figures(document, prepared)
-    markdown, navigation, ledger = _render(document, prepared, replacements, figures)
+    markdown, navigation, ledger = _render(document, prepared, replacements, figures, normalize_punctuation)
     assets = Path(document["assets_root"]).resolve()
     for relative, expected in document["input_hashes"].get("assets", {}).items():
         source, target = (assets / relative).resolve(), (destination / relative).resolve()
@@ -110,6 +134,8 @@ def export_book(document, prepared, destination, *, title, author="", make_epub=
     save_json(destination / "navigation.json", navigation)
     result = dict(markdown=str(md), sources=str(destination / "book.sources.json"), source_count=ledger["source_count"],
                   note_count=ledger["note_count"], navigation_count=len(navigation), package_verified=False)
+    if normalize_punctuation:
+        result["punctuation_stats"] = ledger["punctuation_stats"]
     if make_epub:
         result["pandoc"] = configure_pandoc()
         epub_content.markdown_manifest(md)

@@ -430,13 +430,17 @@ def _stats(attempts, cache_hits):
                   failed_calls=0, cache_hits=cache_hits, duration_seconds=0.0,
                   unknown_duration_calls=0, reserved_output_tokens=0, estimated_input_tokens=0)
     for attempt in attempts:
+        retries = len(attempt.get("transport_retries", ()))
+        totals["calls"] += retries
+        totals["failed_calls"] += retries
+        totals["unknown_usage_calls"] += retries
         duration = attempt.get("duration_seconds")
         if isinstance(duration, (int, float)):
             totals["duration_seconds"] += duration
         else:
             totals["unknown_duration_calls"] += 1
-        totals["reserved_output_tokens"] += attempt["max_output_tokens"]
-        totals["estimated_input_tokens"] += attempt["estimated_input_tokens"]
+        totals["reserved_output_tokens"] += attempt["max_output_tokens"] * (1 + retries)
+        totals["estimated_input_tokens"] += attempt["estimated_input_tokens"] * (1 + retries)
         totals["failed_calls"] += attempt["status"] not in {"completed", "response_received"}
         usage = attempt.get("usage")
         if isinstance(usage, dict):
@@ -577,7 +581,7 @@ def _run(document, prepared, folder, **options):
     decisions, operations, expansions = [], [], []
     pending = []
     cache_hits = 0
-    initial_calls = len(attempts)
+    initial_calls = _stats(attempts, 0)["calls"]
     backend_unavailable = False
     for task in tasks:
         if task['kind'] == 'ocr_phrase_loop':
@@ -686,8 +690,23 @@ def _run(document, prepared, folder, **options):
                     _save(path, attempt)  # Reserve BEFORE invoking the physical request.
                     attempts.append(attempt)
                     started = time.monotonic()
+                    def before_retry(failure):
+                        consumed = _stats(attempts, cache_hits)
+                        if (consumed["calls"] >= options["max_calls"]
+                                or consumed["reserved_output_tokens"] + cap > options["max_output_tokens"]
+                                or options["max_input_tokens"] is not None
+                                and consumed["estimated_input_tokens"] + estimate > options["max_input_tokens"]):
+                            return False
+                        attempt.setdefault("transport_retries", []).append(failure)
+                        _save(path, attempt)  # Reserve the second physical attempt before sending.
+                        return True
                     try:
-                        value = options["callback"](prompt, images, max_output_tokens=cap)
+                        retry_call = getattr(type(options["callback"]), "review_with_retry_budget", None)
+                        if retry_call is None:
+                            value = options["callback"](prompt, images, max_output_tokens=cap)
+                        else:
+                            value = retry_call(options["callback"], prompt, images, max_output_tokens=cap,
+                                               before_retry=before_retry)
                         raw, usage, original = _unpack(value)
                         attempt.update(status="response_received", raw=raw, response=original, usage=usage)
                         if isinstance(value, dict) and "request" in value:
@@ -758,7 +777,7 @@ def _run(document, prepared, folder, **options):
             if protocol is not None:
                 pending[-1]["origin"] = origin
     stats = _stats(attempts, cache_hits)
-    stats.update(new_calls=len(attempts) - initial_calls, reviewed_units=len(decisions), pending_units=len(pending),
+    stats.update(new_calls=stats["calls"] - initial_calls, reviewed_units=len(decisions), pending_units=len(pending),
                  selected_units=len(selected_tasks) if options["task_ids"] is not None else
                  sum(options.get("local_queue") or t.get("severity") != "low" or t["task_id"] in options["manual_decisions"] or t['task_id'] in requested_ids for t in tasks),
                  confirmed_units=sum(all(v["status"] != "uncertain" for v in d["decisions"]) for d in decisions),
