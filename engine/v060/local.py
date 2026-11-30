@@ -5,12 +5,18 @@ from statistics import median
 
 from engine.v050.document import canonical, digest
 from engine.v050.local import prepare as base_prepare, _box, _compact, _edge, _issue, PROTECTED
-from engine.v050.paragraphs import inherit
+from engine.v050.paragraphs import INDEX_ENTRY, _index_pages, inherit
 
 PASSES = ("ordinal_headings", "sparse_furniture", "printed_toc")
 ORDINAL = re.compile(r"^(其|第)[一二三四五六七八九十]{1,3}$")
 TOC_ROW = re.compile(r"^(.{2,100}?)\s+[.．…·⋯\s]*([0-9]{1,5})\s*$")
 TERMINAL = re.compile(r'[。！？!?；;：:][”’"』」）)]?$')
+SUBSTANTIVE_ROLES = {"body", "reference", "toc", "toc_entry", "image", "heading"}
+
+
+def _substantive(rows, block):
+    return [b for b in rows if not b["omitted"] and b["role"] in SUBSTANTIVE_ROLES
+            and b["source_id"] != block["source_id"] and (b["role"] == "image" or b["text"].strip())]
 
 
 def normalize_passes(values):
@@ -63,23 +69,29 @@ def ordinal_headings(document, baseline):
 
 def sparse_furniture(document, baseline):
     blocks = baseline["blocks"]
-    groups, folios, by_page = defaultdict(list), defaultdict(list), defaultdict(list)
+    groups, folios, marginal_numbers, by_page = (defaultdict(list) for _ in range(4))
     for block in blocks:
         by_page[block["page"]].append(block)
+        if (block["kind"] == "page_number" and _edge(block)
+                and re.fullmatch(r"\d{1,5}", block["text"].strip())):
+            marginal_numbers[block["page"]].append(block)
+            if block["omitted"]:
+                folios[(_edge(block), int(block["text"]) - block["page"])].append(block)
         if not block["omitted"] or not _box(block):
             continue
         if block["kind"] in {"header", "footer"}:
             groups[(_edge(block), _compact(block["text"]))].append(block)
-        if block["kind"] == "page_number" and re.fullmatch(r"\d{1,5}", _compact(block["text"])):
-            folios[(_edge(block), int(_compact(block["text"])) - block["page"])].append(block)
     changes, events = {}, []
     for block in blocks:
         page, box, edge, text = block["page"], _box(block), _edge(block), _compact(block["text"])
-        body = [b for b in by_page[page] if b["role"] in {"body", "reference", "toc", "toc_entry"}
-                and b["source_id"] != block["source_id"] and b["text"].strip()]
+        body = _substantive(by_page[page], block)
         if (block["role"] not in {"body", "furniture_candidate"}
-                or page < 2 or block["omitted"] or not box or not edge or not text or len(text) > 50
-                or PROTECTED.search(text) or not body or sum(len(_compact(b["text"])) for b in body) >= 90):
+                or block["omitted"] or not box or not edge or not text or len(text) > 50
+                or PROTECTED.search(text) or not body
+                or sum(len(_compact(b["text"])) for b in body if b["role"] != "image") >= 90):
+            continue
+        illustrated = any(b["role"] == "image" for b in body)
+        if page < 2 and not (illustrated and block["kind"] == "page_number"):
             continue
         peers, reason = [], None
         candidates = groups.get((edge, text), [])
@@ -87,22 +99,127 @@ def sparse_furniture(document, baseline):
                 and len({b["page"] for b in candidates}) >= 2
                 and abs(box[1] - median(_box(b)[1] for b in candidates)) <= .025):
             peers, reason = candidates, "exact established furniture text and stable margin on a sparse content page"
-        elif block["kind"] == "page_number" and re.fullmatch(r"[\d()（）]{1,8}", text) and re.search(r"\d", text):
-            for (slot, offset), candidates in folios.items():
-                # Shape/slot classification never repairs or guesses the printed numeral.
+        elif block["kind"] == "page_number":
+            # A caption or a printed multi-number list is not a folio.
+            literal = block["text"].strip()
+            digits = re.sub(r"[()（）]", "", literal)
+            # Keep the legacy parser-folio shape rule on text pages, but
+            # require its digit skeleton to agree with the established offset.
+            if re.fullmatch(r"[\d()（）]{1,8}", literal) and re.fullmatch(r"\d{1,5}", digits):
+                offset = int(digits) - page
+                candidates = folios.get((edge, offset), [])
+                center, top = (box[0] + box[2]) / 2, box[1]
+
+                def close(rows):
+                    boxes = [p for b in rows if (p := _box(b)) is not None]
+                    return (boxes and abs(top - median(p[1] for p in boxes)) <= .025
+                            and abs(center - median((p[0] + p[2]) / 2 for p in boxes)) <= .06)
+
                 same_side = [b for b in candidates if b["page"] % 2 == page % 2]
-                numeric_matches = not text.isdecimal() or int(text) - page == offset
-                if (slot == edge and len({b["page"] for b in candidates}) >= 3 and same_side
-                        and numeric_matches and abs(box[1] - median(_box(b)[1] for b in same_side)) <= .025
-                        and abs((box[0] + box[2]) / 2 - median((_box(b)[0] + _box(b)[2]) / 2 for b in same_side)) <= .06):
-                    peers, reason = candidates, "parser folio shape and established alternating margin/folio system; literal unchanged"
-                    break
+                if (len({b["page"] for b in candidates}) >= 3 and close(same_side)
+                        and (not illustrated or literal.isdecimal())):
+                    peers, reason = candidates, "parser folio and established parity-specific margin and offset"
+                elif illustrated and literal.isdecimal():
+                    centers = [(p[0] + p[2]) / 2 for b in candidates if (p := _box(b)) is not None]
+                    adjacent = [b for p in (page-1, page+1) if len(marginal_numbers[p]) == 1
+                                for b in marginal_numbers[p] if _edge(b) == edge and int(b['text']) - p == offset
+                                and (b['omitted'] or close([b]))]
+                    competing = any(b["kind"] == "page_number" and _edge(b) and b is not block for b in by_page[page])
+                    if (not competing and len({b["page"] for b in candidates}) >= 3 and close(candidates)
+                            and max(centers)-min(centers) <= .06):
+                        peers, reason = candidates, "illustrated page in an established single-position folio sequence"
+                    elif not competing and adjacent:
+                        peers, reason = adjacent, "isolated marginal numeral on illustrated page continues an adjacent printed folio"
         if reason:
             change = dict(role="running_furniture", omitted=True, omission_reason=reason)
             changes[block["source_id"]] = change
             events.append(_event("sparse_furniture", block,
                 dict(peer_source_ids=[b["source_id"] for b in peers], reason=reason), change))
     return changes, events
+
+
+def resolve_high_confidence_boundaries(prepared, inventory):
+    """Resolve only unobstructed adjacent body pairs, in the derived plan."""
+    from .printed_layout import boundary_evidence
+
+    issues = prepared['issues']
+    if not any(i['kind'] == 'paragraph_boundary' and len(i['source_ids']) == 2 for i in issues):
+        return
+    blocks = prepared['blocks']
+    indexes = _index_pages(blocks)
+    visible = [b for b in blocks if not b.get('omitted') and (b['text'].strip() or b['role'] == 'image')]
+    adjacent = {(a['source_id'], b['source_id']): (a, b) for a, b in zip(visible, visible[1:])}
+    folios = {f['source_id'] for f in inventory.get('embedded_folios', [])}
+    kept = []
+    for issue in issues:
+        pair = adjacent.get(tuple(issue['source_ids'])) if issue['kind'] == 'paragraph_boundary' else None
+        if not pair:
+            kept.append(issue)
+            continue
+        left, right = pair
+        if (left['role'] != 'body' or right['role'] != 'body' or right['page'] != left['page']+1
+                or right.get('source_markdown_status') == 'explicit_join_decision'
+                or any(b.get('footnote') for b in pair)):
+            kept.append(issue)
+            continue
+        relation = None
+        evidence = issue.get('printed_boundary', {})
+        li, ri = left['text'].strip().splitlines()[-1], right['text'].strip().splitlines()[0]
+        possible_folio = (any(b['source_id'] in folios for b in pair) or evidence.get('printed_folio')
+                          or bool(re.search(r'\n[ \t]*\d{1,5}[ \t]*\Z', left['text'].rstrip())))
+        if not possible_folio:
+            if left['page'] in indexes or right['page'] in indexes:
+                # Numeric-only lines and unfinished ranges/lists stay in the queue.
+                numbered_entry = INDEX_ENTRY.fullmatch(ri) or re.fullmatch(
+                    r'[^\W\d_][^\n。！？!?]{0,100}?(?:\s+|[，,：:]\s*)\d+(?:\s*[,，、—–-]\s*\d+)*', ri)
+                confirmed_index_pages = {left['page'], right['page']} & indexes
+                if (re.search(r'\d\Z', li) and re.match(r'[^\W\d_]', ri) and numbered_entry
+                        and (len(confirmed_index_pages) == 2 or INDEX_ENTRY.fullmatch(ri)
+                             and INDEX_ENTRY.fullmatch(li))):
+                    relation, evidence = 'separate', dict(index_pages=sorted(confirmed_index_pages))
+            else:
+                relation = boundary_evidence(left, right, evidence.get('previous'), evidence.get('following'))
+        if relation:
+            right['join_previous'] = relation == 'join'
+            right.pop('join_separator', None)
+            if relation == 'join':
+                right['join_previous_source_id'] = left['source_id']
+            else:
+                right.pop('join_previous_source_id', None)
+            operation = dict(op='v060_high_confidence_boundary', origin='automatic_local',
+                             page=right['page'], issue_id=issue['issue_id'], source_ids=issue['source_ids'],
+                             relation=relation, evidence=evidence)
+            prepared['operations'].append(operation)
+            right['automatic_boundary'] = dict(operation, source_hashes=[digest(b['text']) for b in pair])
+        else:
+            kept.append(issue)
+    prepared['issues'] = kept
+
+
+def _restore_automatic_boundaries(document, prepared, protected):
+    """Carry raster decisions through runtime recomputation only if still valid."""
+    saved = document.get('automatic_boundaries', {})
+    if not saved:
+        return
+    visible = [b for b in prepared['blocks'] if not b['omitted'] and (b['text'].strip() or b['role'] == 'image')]
+    restored = set()
+    for left, right in zip(visible, visible[1:]):
+        sid = right['source_id']
+        witness = saved.get(sid)
+        pair = [left['source_id'], sid]
+        if (not witness or sid in protected or left['role'] != 'body' or right['role'] != 'body'
+                or witness['source_ids'] != pair or witness['source_hashes'] != [digest(left['text']), digest(right['text'])]):
+            continue
+        right.pop('join_separator', None)
+        if witness['relation'] == 'join':
+            right.update(join_previous=True, join_previous_source_id=pair[0])
+        else:
+            right['join_previous'] = False
+            right.pop('join_previous_source_id', None)
+        right['automatic_boundary'] = witness
+        prepared['operations'].append({k: v for k, v in witness.items() if k != 'source_hashes'})
+        restored.add(tuple(pair))
+    prepared['issues'] = [i for i in prepared['issues'] if not (i['kind'] == 'paragraph_boundary' and tuple(i['source_ids']) in restored)]
 
 
 def _sparse_furniture_issues(prepared):
@@ -116,10 +233,8 @@ def _sparse_furniture_issues(prepared):
                 or block["kind"] not in {"header", "footer", "page_number"}
                 or page < 2 or not _edge(block) or not text or len(text) > 50 or PROTECTED.search(text)):
             continue
-        body = [b for b in by_page[page] if not b["omitted"]
-                and b["role"] in {"body", "reference", "toc", "toc_entry"}
-                and b["source_id"] != block["source_id"] and b["text"].strip()]
-        chars = sum(len(_compact(b["text"])) for b in body)
+        body = _substantive(by_page[page], block)
+        chars = sum(len(_compact(b["text"])) for b in body if b["role"] != "image")
         if not body or chars >= 90:
             continue
         existing = {i["issue_id"] for i in prepared["issues"]}
@@ -216,7 +331,7 @@ def _furniture_boundaries(document, prepared, new_omissions, protected):
 def prepare(document, passes=(), *, structure_overrides=None):
     selected = normalize_passes(passes)
     baseline = base_prepare(document)
-    if not selected and not structure_overrides:
+    if not selected and not structure_overrides and not document.get('automatic_boundaries'):
         return inherit(document, baseline)
     overrides, events = {}, []
     for name in selected:
@@ -235,6 +350,7 @@ def prepare(document, passes=(), *, structure_overrides=None):
         omissions = {sid for sid, change in overrides.items() if change.get("omitted") is True}
         _furniture_boundaries(document, result, omissions, protected)
         _sparse_furniture_issues(result)
+    _restore_automatic_boundaries(document, result, protected)
     actual = {b["source_id"]: b for b in result["blocks"]}
     # A resolved furniture uncertainty must not linger as a stale task.
     result["issues"] = [i for i in result["issues"] if not (i["kind"] == "uncertain_furniture"

@@ -11,9 +11,9 @@ from pathlib import Path
 from engine.v050.document import canonical, digest, save_json
 from engine.v050 import review as shared
 from .augment import augment
-from .focused_review import FACSIMILE_ANSWERS
+from .focused_review import FACSIMILE_ANSWERS, missing_line_match
 from .layout import load_layout, attach_layout, _parent_digest
-from .printed_layout import heading_evidence
+from .printed_layout import heading_evidence, intra_block_break_evidence
 
 SCHEMA = "targeted_review_v060_runtime_1"
 MAX_LAYOUT_BREAKS = 8
@@ -37,6 +37,22 @@ def _save_manifest(path, value):
     return digest(path.read_bytes())
 
 
+def _merge_layouts(items):
+    """Give the layout reader one item per source without losing image proofs."""
+    merged = {}
+    for item in items:
+        sid = item['source_id']
+        if sid not in merged:
+            merged[sid] = copy.deepcopy(item)
+            continue
+        target = merged[sid]
+        target['breaks'].extend(copy.deepcopy(item['breaks']))
+        target.setdefault('additional_layout_evidence', []).append(copy.deepcopy(item))
+    for item in merged.values():
+        item['breaks'].sort(key=lambda b: b['offset'])
+    return list(merged.values())
+
+
 class RuntimeProtocol:
     schema = SCHEMA
 
@@ -44,7 +60,8 @@ class RuntimeProtocol:
         self.document = document
         self.directory = Path(directory).resolve()
         self.manual_layout = manual_layout
-        self.seen_sources = {i["source_id"] for i in (manual_layout or {}).get("items", [])}
+        self.manual_sources = {i["source_id"] for i in (manual_layout or {}).get("items", [])}
+        self.seen_breaks = set()
         self.seen_slots = set()
 
     def prompt(self, task, blocks):
@@ -77,7 +94,8 @@ class RuntimeProtocol:
             "with page_start/page_end=true; both null only for a page with no registered sources. "
             'relation={"kind":"independent"} or {"kind":"continue","anchor_source_id":AFTER_ID,"separator":"" or " "}. '
             "Continue requires an ordinary body/toc_entry anchor and means append only this exact missing line. "
-            "Do not add text already present in registered sources. Use uncertain/systemic for insufficient evidence. "
+            "Only add a physically separate, visible missing line at the stated slot. A repeat elsewhere in the page "
+            "does not rule out an omission here. Use uncertain/systemic for insufficient evidence. "
             "A systemic finding proposes follow-up only; it never authorizes additional calls.\n"
         )
         head, request = prompt.split("\nREQUEST=", 1)
@@ -236,20 +254,28 @@ class RuntimeProtocol:
         by_id = {b["source_id"]: b for b in projected}
         originals = {b["source_id"]: b for b in self.document["blocks"]}
         changed_text = {v["source_id"] for v in values if v["edits"]}
-        clean_layouts, clean_additions, sources, slots = [], [], set(), set()
+        clean_layouts, clean_additions, vetoes = [], [], []
+        accepted, proposed, slots = set(), set(), set()
         total_breaks = 0
         for i, item in enumerate(layouts):
             if not isinstance(item, dict) or set(item) != {"source_id", "breaks", "image_index", "reason"}:
                 raise ValueError("invalid runtime layout fields (offsets are program-derived)")
             sid = item["source_id"]
-            if sid not in task["source_ids"] or sid in sources | self.seen_sources or sid in changed_text:
-                raise ValueError("runtime layout source is outside scope, duplicated, manual-covered or text-edited")
+            if sid not in task["source_ids"] or sid in self.manual_sources or sid in changed_text:
+                raise ValueError("runtime layout source is outside scope, manual-covered or text-edited")
             source = originals[sid]
             if by_id[sid]["text"] != source["text"] or by_id[sid].get("role") != "body" or by_id[sid].get("omitted"):
                 raise ValueError("runtime layout requires unchanged visible original body text")
             boundaries = item["breaks"]
             if not isinstance(boundaries, list) or not boundaries:
                 raise ValueError("runtime layout requires literal paragraph anchors")
+            total_breaks += len(boundaries)
+            if total_breaks > MAX_LAYOUT_BREAKS:
+                raise ValueError("runtime response has too many paragraph boundaries")
+            evidence, provenance = self._evidence(task, request, item["image_index"], source["bbox"], cache_key, attempt_number)
+            if provenance["physical_page"] != source["page"]+1:
+                raise ValueError("runtime layout points to another page image")
+            reason = self._reason(item)
             clean = []
             for boundary in boundaries:
                 if not isinstance(boundary, dict) or set(boundary) != {"before", "after"}:
@@ -260,18 +286,24 @@ class RuntimeProtocol:
                 needle = before + "\n" + after
                 if source["text"].count(needle) != 1:
                     raise ValueError("runtime paragraph anchors are absent or ambiguous")
-                clean.append(dict(offset=source["text"].index(needle)+len(before), before=before, after=after))
-            total_breaks += len(clean)
-            evidence, provenance = self._evidence(task, request, item["image_index"], source["bbox"], cache_key, attempt_number)
-            if provenance["physical_page"] != source["page"]+1:
-                raise ValueError("runtime layout points to another page image")
-            clean_layouts.append(dict(evidence_id=f"{cache_key}-layout-{i}", source_id=sid,
-                source_text_sha256=digest(source["text"]), physical_page=source["page"]+1,
-                source_bbox=source["bbox"], breaks=clean, origin="runtime_model", reviewer="runtime_model",
-                reason=self._reason(item), evidence=evidence, runtime_provenance=provenance))
-            sources.add(sid)
-        if total_breaks > MAX_LAYOUT_BREAKS:
-            raise ValueError("runtime response has too many paragraph boundaries")
+                offset = source["text"].index(needle)+len(before)
+                key = (sid, offset)
+                if key in self.seen_breaks or key in proposed:
+                    raise ValueError("duplicate runtime paragraph seam at an original newline offset")
+                proposed.add(key)
+                seam = dict(offset=offset, before=before, after=after)
+                geometry = intra_block_break_evidence(self.document.get('pdf'), source['page'], source, before, after)
+                if geometry and geometry.get('contradicts_split') is True:
+                    vetoes.append(dict(source_id=sid, boundary=seam, geometry=geometry, model_reason=reason,
+                                       evidence=evidence, runtime_provenance=provenance))
+                else:
+                    clean.append(seam)
+                    accepted.add(key)
+            if clean:
+                clean_layouts.append(dict(evidence_id=f"{cache_key}-layout-{i}", source_id=sid,
+                    source_text_sha256=digest(source["text"]), physical_page=source["page"]+1,
+                    source_bbox=source["bbox"], breaks=clean, origin="runtime_model", reviewer="runtime_model",
+                    reason=reason, evidence=evidence, runtime_provenance=provenance))
         for i, item in enumerate(additions):
             required = {"physical_page", "bbox", "literal", "anchors", "relation", "image_index", "reason"}
             if not isinstance(item, dict) or not required <= set(item) or set(item)-required-{"page_start", "page_end"}:
@@ -303,17 +335,25 @@ class RuntimeProtocol:
             if slot in slots | self.seen_slots:
                 raise ValueError("runtime addition conflicts with another insertion slot")
             literal = item["literal"]
-            if not isinstance(literal, str) or not literal.strip() or any(literal in b["text"] for b in blocks if b["page"]==page-1):
-                raise ValueError("runtime addition is empty or duplicates registered page content")
+            if not isinstance(literal, str) or not literal.strip():
+                raise ValueError("runtime addition is empty")
             relation = item["relation"]
             if not isinstance(relation, dict) or (set(relation) != {"kind"} if relation.get("kind")=="independent"
                     else set(relation) != {"kind", "anchor_source_id", "separator"}):
                 raise ValueError("runtime addition relation fields invalid")
+            left, right = (by_id[a['source_id']] if a else None for a in (clean_anchors['after'], clean_anchors['before']))
+            match = missing_line_match(literal, relation.get('kind'), left['text'] if left else None,
+                                       right['text'] if right else None)
+            if match:
+                raise ValueError("runtime addition duplicates an adjacent seam" if match == 'duplicate'
+                                 else "runtime addition uncertain: a short repeated line equals an adjacent source")
             if relation.get("kind") == "continue":
-                left = clean_anchors["after"]
-                previous = by_id.get(left["source_id"]) if left else None
-                if not previous or previous.get("role") not in {"body", "toc_entry"} or previous.get("footnote") or "<" in previous["text"]:
+                if not left or left.get("role") not in {"body", "toc_entry"} or left.get("footnote") or "<" in left["text"]:
                     raise ValueError("runtime continuation crosses a protected source")
+                # A prefix without its adjoining note marker can be a partial
+                # transcription of an existing referenced line, not an addition.
+                if any(left['text'][:r['start']].strip() == literal.strip() for r in left.get('note_ref_spans', [])):
+                    raise ValueError("runtime continuation uncertain: literal matches a source prefix before a note marker")
             evidence, provenance = self._evidence(task, request, item["image_index"], item["bbox"], cache_key, attempt_number)
             if provenance["physical_page"] != page:
                 raise ValueError("runtime addition points to another page image")
@@ -327,7 +367,7 @@ class RuntimeProtocol:
         # commits its unit or ordinary text/structure decisions.
         unit_root = self.directory / "runtime-units" / cache_key
         if clean_layouts:
-            manifest = self._layout_manifest(clean_layouts)
+            manifest = self._layout_manifest(_merge_layouts(clean_layouts))
             path = unit_root / "layout.json"
             receipt = load_layout(self.document, path, _save_manifest(path, manifest))
             attach_layout(self.document, dict(blocks=projected, operations=[], stats={}), receipt)
@@ -335,9 +375,13 @@ class RuntimeProtocol:
             manifest = self._augmentation_manifest(clean_additions)
             path = unit_root / "augmentation.json"
             augment(self.document, path, _save_manifest(path, manifest))
-        self.seen_sources.update(sources)
+        self.seen_breaks.update(accepted)
         self.seen_slots.update(slots)
-        return values, systemic, dict(layouts=clean_layouts, additions=clean_additions,
+        vetoed_sources = {item['source_id'] for item in vetoes}
+        for value in values:
+            if value['source_id'] in vetoed_sources and value['status'] == 'no_change':
+                value.update(status='uncertain', reason='A proposed paragraph break was vetoed by original printed line geometry.')
+        return values, systemic, dict(layouts=clean_layouts, additions=clean_additions, layout_geometry_vetoes=vetoes,
                                      origin="runtime_model", response_sha256=digest(canonical(payload)))
 
     @staticmethod
@@ -362,23 +406,38 @@ class RuntimeProtocol:
         by_id = {b["source_id"]: b for b in reviewed["blocks"]}
         layouts, additions, pending = [], [], []
         candidates = []
+        seen = set()
         for decision in reviewed["decisions"]:
             extension = decision.get("extensions", {})
+            for veto in extension.get('layout_geometry_vetoes', []):
+                pending.append(dict(task_id=decision['task_id'], status='runtime_layout_geometry_veto',
+                    source_ids=[veto['source_id']], reason='Original printed lines contradict the proposed paragraph break.',
+                    evidence=veto))
             image = extension.get("facsimile")
             if image and image["classification"] == "handwritten_facsimile":
                 candidates.append((decision["task_id"], image))
             group_layouts, group_additions = extension.get("layouts", []), extension.get("additions", [])
             try:
+                seams = set()
                 for item in group_layouts:
                     source = by_id[item["source_id"]]
                     if digest(source["text"]) != item["source_text_sha256"] or source.get("role") != "body" or source.get("omitted"):
                         raise ValueError("runtime layout was invalidated by a later source decision")
+                    image_path = Path(item['evidence']['path'])
+                    if not image_path.is_file() or digest(image_path.read_bytes()) != item['evidence']['sha256']:
+                        raise ValueError("runtime layout image evidence changed before materialization")
+                    for seam in item['breaks']:
+                        key = (item['source_id'], seam['offset'])
+                        if key in seams or key in seen:
+                            raise ValueError("runtime layout duplicates a materialized source seam")
+                        seams.add(key)
                 for item in group_additions:
                     for anchor in item["anchors"].values():
                         if anchor is not None and (digest(by_id[anchor["source_id"]]["text"]) != anchor["text_sha256"] or by_id[anchor["source_id"]].get("omitted")):
                             raise ValueError("runtime addition anchor was invalidated by a later source decision")
                 layouts.extend(group_layouts)
                 additions.extend(group_additions)
+                seen.update(seams)
             except ValueError as exc:
                 pending.append(dict(task_id=decision["task_id"], status="runtime_extension_conflict", reason=str(exc),
                                     source_ids=[i["source_id"] for i in group_layouts]))
@@ -390,6 +449,7 @@ class RuntimeProtocol:
             document = augment(document, path, expected)
             artifacts["augmentation"] = dict(path=str(path), sha256=expected)
         receipt = self.manual_layout
+        layouts = _merge_layouts(layouts)
         if layouts:
             path = directory / "runtime-layout.json"
             items = copy.deepcopy((self.manual_layout or {}).get("items", [])) + layouts
@@ -423,6 +483,11 @@ class RuntimeProtocol:
             manifest = dict(pdf_sha256=document["input_hashes"]["pdf"], items=facsimiles)
             artifacts["facsimiles"] = dict(path=str(path), sha256=_save_manifest(path, manifest))
             document = dict(document, facsimiles=facsimiles)
+        # The runner may rebuild its final plan after an unrelated edit. Pass
+        # the local receipts forward separately from immutable source blocks.
+        boundaries = {sid: b['automatic_boundary'] for sid, b in by_id.items() if b.get('automatic_boundary')}
+        if boundaries:
+            document = dict(document, automatic_boundaries=boundaries)
         return document, receipt, dict(origin="runtime_model", layout_sources=len(layouts),
             layout_breaks=sum(len(i["breaks"]) for i in layouts), added_sources=len(additions),
             facsimile_regions=len(facsimiles), rejected_extensions=len(pending)), artifacts, pending

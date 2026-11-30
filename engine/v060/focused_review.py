@@ -103,6 +103,24 @@ def _unique(pairs):
     return result
 
 
+def missing_line_match(literal, relation, previous=None, following=None):
+    """Only direct anchors can show that the nominated ink is already covered."""
+    compact = lambda s: ''.join(s.split())
+    value = compact(literal)
+    if not value:
+        return None
+    # An independent short line or a page reference can legitimately recur at
+    # a different physical position. An exact block match then needs review.
+    repeatable = (relation == 'independent' and len(value) <= 12
+                  or bool(re.fullmatch(r'[\d,，、—–-]{1,24}', value)))
+    left, right = compact(previous or ''), compact(following or '')
+    if value in (left, right):
+        return 'uncertain' if repeatable else 'duplicate'
+    if not repeatable and (left.endswith(value) or right.startswith(value)):
+        return 'duplicate'
+    return None
+
+
 def decode(raw,state):
     response=json.loads(raw,object_pairs_hook=_unique)
     if state['kind'] == 'facsimile':
@@ -168,12 +186,16 @@ def decode(raw,state):
                 raise ValueError('missing literal must be one bounded visible line')
             if relation not in {'continue','independent'} or relation=='continue' and not c['after']:
                 raise ValueError('invalid missing-line relationship')
-            if any(''.join(literal.split()) in ''.join(t['text'].split()) for t in targets.values()):
-                continue
             if (c.get('numeric_index_continuation') is True and re.fullmatch(r'[\d\s,，、—–-]+',literal)
                     and re.search(r'\d',literal)):
                 relation='continue'
                 reason='Program-derived numeric-index continuation: visible digits follow an unfinished numbered entry at its hanging margin.'
+            match = missing_line_match(literal, relation, *(targets[s]['text'] if s else None
+                                                           for s in (c['after'], c['before'])))
+            if match == 'uncertain':
+                uncertain.update(task['source_ids'])
+            if match:
+                continue
             def anchor(sid,side):
                 if sid is None:return None
                 text=targets[sid]['text'];piece=text[-48:] if side=='after' else text[:48]
