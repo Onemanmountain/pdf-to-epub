@@ -3,7 +3,7 @@ from collections import defaultdict
 from statistics import median
 import re
 
-from .visual_candidates import _bands, _pixel, _norm
+from .visual_candidates import _bands, _mask, _pixel, _norm
 
 
 def _lines(row, mask):
@@ -12,12 +12,70 @@ def _lines(row, mask):
             if d-b >= max(5, .007*mask.height)]
 
 
+def intra_block_break_evidence(pdf_path, page, block, before, after):
+    """Measure a uniquely mapped original newline; page is zero-based.
+
+    Do not infer which printed line an OCR newline represents when the line
+    counts or relative widths disagree. Only use stable, repeated ink margins.
+    """
+    if not pdf_path or not block.get('bbox') or not before or not after:
+        return None
+    text = block['text']
+    needle = before + '\n' + after
+    if text.count(needle) != 1:
+        return None
+    index = text.count('\n', 0, text.index(needle))
+    literals = text.split('\n')
+    if len(literals) < 4 or any(not s.strip() for s in literals):
+        return None
+    import pymupdf
+    try:
+        with pymupdf.open(pdf_path) as pdf:
+            if not 0 <= page < len(pdf):
+                return None
+            lines = _lines(block, _mask(pdf[page]))
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if len(lines) != len(literals):
+        return None
+    em = median(b[3]-b[1] for b in lines)
+    widths = [b[2]-b[0] for b in lines]
+    lengths = [sum(1 if ord(c) >= 0x2e80 else .55 for c in s if not c.isspace()) for s in literals]
+    pitch = median(w/n for w,n in zip(widths,lengths))
+    if (any(not .68*em <= b[3]-b[1] <= 1.4*em for b in lines)
+            or any(abs(w-length*pitch) > max(2*em,.25*w) for w,length in zip(widths,lengths))):
+        return None
+    long = [b for b,w in zip(lines,widths) if w >= max(widths)*.85 and w >= 10*em]
+    if len(long) < 3:
+        return None
+    left, right = median(b[0] for b in long), median(b[2] for b in long)
+    aligned = [b for b in long if abs(b[0]-left) <= .55*em and abs(b[2]-right) <= .55*em]
+    if len(aligned) < max(3, len(long)*.6):
+        return None
+    steps = [b[1]-a[1] for a,b in zip(lines,lines[1:])]
+    other_steps = steps[:index]+steps[index+1:]
+    leading = median(other_steps)
+    if not .95*em <= leading <= 3*em or sum(abs(s-leading) <= .22*em for s in other_steps) < 2:
+        return None
+    short = (right-lines[index][2])/em
+    indent = (lines[index+1][0]-left)/em
+    extra = (steps[index]-leading)/leading
+    contradicts = abs(short) <= .85 and abs(indent) <= .5 and abs(extra) <= .20
+    supports = (short >= 2.2 or indent >= 1.4 or extra >= .35) and not (short < -1 or indent < -.7 or extra < -.2)
+    if not (contradicts or supports):
+        return None
+    return dict(contradicts_split=contradicts, supports_split=supports, prev_shortfall=round(short, 3),
+                next_indent=round(indent, 3), extra_gap_ratio=round(extra, 3),
+                reference_lines=len(aligned), glyph_height=em)
+
+
 def boundary_measurements(rows, mask, targets, folios=()):
     """Use long lines of ordinary prose in the same column as margin witnesses."""
     by_id = {r['source_id']: _lines(r, mask) for r in rows
              if r.get('bbox') and r.get('role') == 'body' and not r.get('omitted')}
     for folio in folios:
-        by_id[folio['source_id']].pop()
+        if by_id.get(folio['source_id']):
+            by_id[folio['source_id']].pop()
     long_lines = [line for lines in by_id.values() for line in lines
                   if line[2]-line[0] >= .60*mask.width]
     if len(long_lines) < 3:
@@ -33,10 +91,11 @@ def boundary_measurements(rows, mask, targets, folios=()):
     result = {}
     for sid in targets:
         lines = by_id.get(sid)
-        if not lines or not .65*em <= lines[0][3]-lines[0][1] <= 1.45*em:
+        if not lines or any(not .65*em <= line[3]-line[1] <= 1.45*em for line in (lines[0], lines[-1])):
             continue
         result[sid] = dict(first_indent=round((lines[0][0]-left)/em,2),
                            last_shortfall=round((right-lines[-1][2])/em,2),
+                           margin_left=left/mask.width, margin_right=right/mask.width,
                            reference_lines=len(aligned), glyph_height=em, indented_starts=indented_starts)
     return result
 
@@ -88,6 +147,30 @@ def embedded_folios(page, rows, mask, witnesses):
             results.append(dict(source_id=row['source_id'], printed_label=match[1], bbox=box,
                 literal_suffix=match[0], page=page, witnesses=[b['source_id'] for b in [before,after,*peers]]))
     return results
+
+
+def _sentence_end(text):
+    return re.sub(r'(?:\[\^[^\]\n]+\]|[①-⑳”’」』）)"\'\s])+\Z', '', text)
+
+
+def boundary_evidence(left, right, a, b):
+    """Strict auto-resolution thresholds, stricter than model-facing cues."""
+    if not a or not b or min(a.get('reference_lines', 0), b.get('reference_lines', 0)) < 3:
+        return None
+    if all(key in a and key in b for key in ('margin_left', 'margin_right')):
+        # Facing pages can shift horizontally, but their text-column widths
+        # must still agree. Do not use unrelated column sizes as references.
+        if abs((a['margin_right']-a['margin_left']) - (b['margin_right']-b['margin_left'])) > .06:
+            return None
+    end = _sentence_end(left['text'])
+    terminal = end.endswith(('。', '！', '？', '!', '?', '.', '…'))
+    short, indent = a['last_shortfall'], b['first_indent']
+    if short >= 2.2 and 1.4 <= indent <= 3.2 and terminal:
+        return 'separate'
+    if (abs(short) <= 1.0 and abs(indent) <= .5 and (a['indented_starts'] or b['indented_starts'])
+            and end and not terminal and not end.endswith(tuple('；;：:'))):
+        return 'join'
+    return None
 
 
 def classify_boundary(left, right, a, b):

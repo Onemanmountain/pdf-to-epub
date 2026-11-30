@@ -1,4 +1,4 @@
-"""Cheap independent raster cues nominate tasks; they never authorize edits.
+"""Cheap independent raster cues nominate tasks or resolve clear cases.
 
 All geometry is original-page normalized. No title, page number or book text
 is used as a selector. Detection remains independent of model answers.
@@ -7,6 +7,8 @@ import copy
 import statistics
 import re
 from collections import Counter
+from pathlib import Path
+from typing import Any
 from PIL import Image, ImageDraw
 from engine.v050.document import canonical, digest
 from engine.v050.paragraphs import _index_pages
@@ -33,12 +35,12 @@ def _bands(mask, min_height=2):
     return spans
 
 
-def _mask(page, max_edge=1400):
+def _mask(page, max_edge=1400, threshold=170):
     import pymupdf
     scale = min(2., max_edge / max(page.rect.width, page.rect.height))
     pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csGRAY, alpha=False)
     image = Image.frombytes("L", (pix.width, pix.height), pix.samples)
-    return image.point(lambda v: 255 if v < 170 else 0)
+    return image.point([255] * threshold + [0] * (256-threshold))
 
 
 def _norm(box, width, height):
@@ -49,6 +51,25 @@ def _norm(box, width, height):
 def _pixel(box, width, height):
     return (max(0, int(box[0]*width)), max(0, int(box[1]*height)),
             min(width, int(box[2]*width+.999)), min(height, int(box[3]*height+.999)))
+
+
+def _blank_evidence(mask):
+    # Only the outer scanner border is excluded. A short line or an isolated
+    # glyph can be content even when the total ink fraction is extremely low.
+    core = mask.crop(_pixel([.05, .04, .95, .96], mask.width, mask.height))
+    ink_ratio = core.histogram()[255] / (core.width * core.height)
+    bands = _bands(core, min_height=1)
+    # Permit at most one thin, long horizontal separator, with no other line.
+    rule = False
+    if bounds := core.getbbox():
+        x0, y0, x1, y1 = bounds
+        width, height = x1-x0, y1-y0
+        rule = (bands == [bounds] and width >= .3*core.width and height <= max(1, .002*core.height)
+                and .95 * width * height <= ink_ratio * core.width * core.height and ink_ratio <= .002)
+        if not rule and (ink_ratio > .0005 or bands or width >= 4 or height >= 4):
+            return None
+    return dict(ink_ratio=ink_ratio, connected_line_bands=len(bands), decorative_rule=rule,
+                content_box=[.05, .04, .95, .96])
 
 
 def paragraph_candidates(block, mask):
@@ -190,11 +211,16 @@ def detect(document, prepared):
     pages = {}
     for block in prepared['blocks']:
         pages.setdefault(block['page'],[]).append(block)
-    result = dict(policy=POLICY, input_digest=document['input_digest'], pages=[])
+    result: dict[str, Any] = dict(policy=POLICY, input_digest=document['input_digest'], pages=[],
+                                 boundaries={}, embedded_folios=[], blank_pages={})
+    if not document.get('pdf') or not Path(document['pdf']).is_file():
+        return result
     index_pages=_index_pages(prepared['blocks'])
     sources={b['source_id']:b for b in prepared['blocks']}
     pairs=[i for i in prepared['issues'] if i['kind']=='paragraph_boundary'
-           and len(i['source_ids'])==2 and all(sources[s]['page'] not in index_pages for s in i['source_ids'])]
+           and len(i['source_ids'])==2 and all(s in sources and sources[s]['page'] not in index_pages for s in i['source_ids'])]
+    unparsed = {i['page'] for i in prepared['issues'] if i['kind'] == 'unparsed_page'}
+    registered = {sid for i in prepared['issues'] if i['kind'] == 'uncertain_furniture' for sid in i['source_ids']}
     by_page={}
     for issue in pairs:
         for sid in issue['source_ids']:
@@ -203,12 +229,18 @@ def detect(document, prepared):
     loops = {i['source_ids'][0]: i['loop_evidence'] for i in prepared['issues']
              if i['kind'] == 'ocr_phrase_loop'}
     witnesses=folio_witnesses(prepared['blocks'])
-    result.update(boundaries={}, embedded_folios=[])
+
     established_headers=[b for b in prepared['blocks'] if b.get('omitted') and b.get('bbox')
                          and b.get('role') in {'running_furniture','running_header'} and b['bbox'][3]<.15]
     with pymupdf.open(document['pdf']) as pdf:
         for page in range(len(pdf)):
             mask=_mask(pdf[page])
+            if page in unparsed and _blank_evidence(mask) is not None:
+                # A light scan can contain legible ink below the main detector's threshold.
+                original = pdf[page]
+                blank = _blank_evidence(_mask(original, threshold=220))
+                if blank is not None and not original.get_text().strip():
+                    result['blank_pages'][str(page)] = blank
             rows=pages.get(page,[])
             facsimiles=facsimile_candidates(pdf[page], rows, loops) if loops else []
             folios=embedded_folios(page,rows,mask,witnesses)
@@ -226,7 +258,7 @@ def detect(document, prepared):
                     if (left and re.search(r'\d\s*[,，、—–-]\s*$',left['text'])
                             and c['bbox'][0] > left['bbox'][0]+.01):
                         c['numeric_index_continuation']=True
-            registered={sid for i in prepared['issues'] if i['kind']=='uncertain_furniture' for sid in i['source_ids']}
+
             substantial=any(b.get('role') in {'body','toc','toc_entry'} and len(b['text'])>=80 for b in rows) or sum(b.get('role') in {'body','toc_entry','toc'} for b in rows)>=3
             furniture=[dict(source_id=b['source_id'],bbox=b['bbox']) for b in rows
                        if substantial and b['source_id'] in registered and b.get('role')=='furniture_candidate'
@@ -252,10 +284,22 @@ def detect(document, prepared):
 
 
 def nominate(prepared, inventory):
+    from .local import resolve_high_confidence_boundaries
+
     result=copy.deepcopy(prepared)
+    operations = result.setdefault('operations', [])
+    kept = []
     for issue in result['issues']:
+        blank = inventory.get('blank_pages', {}).get(str(issue['page'])) if issue['kind'] == 'unparsed_page' else None
+        if blank is not None:
+            operations.append(dict(op='blank_unparsed_page', origin='automatic_local', page=issue['page'],
+                                   issue_id=issue['issue_id'], evidence=blank))
+            continue
         if issue['issue_id'] in inventory.get('boundaries',{}):
             issue['printed_boundary']=inventory['boundaries'][issue['issue_id']]
+        kept.append(issue)
+    result['issues'] = kept
+    resolve_high_confidence_boundaries(result, inventory)
     for page in inventory['pages']:
         for item in page.get('facsimile', []):
             ids = item['source_ids']
@@ -270,7 +314,8 @@ def nominate(prepared, inventory):
                          visual_candidates=dict(kind='facsimile', items=[item], policy='phrase_loop_region_v1'))
             issue['issue_id'] = digest(canonical(issue))[:20]
             result['issues'].append(issue)
-        for kind, candidates in [('paragraph',page['paragraph']),('missing',page['missing']),('furniture',page.get('furniture',[]))]:
+        for kind in ('paragraph', 'missing', 'furniture'):
+            candidates = page.get(kind, [])
             if not candidates:
                 continue
             for candidate in candidates:
@@ -281,8 +326,12 @@ def nominate(prepared, inventory):
                            visual_candidates=dict(kind=kind, items=[candidate], policy=POLICY))
                 issue['issue_id']=digest(canonical(issue))[:20]
                 result['issues'].append(issue)
+    furniture = {(i['page'], tuple(i['source_ids'])) for i in result['issues'] if i['kind'] == 'visual_furniture'}
+    result['issues'] = [i for i in result['issues'] if i['kind'] != 'uncertain_furniture'
+                        or (i['page'], tuple(i['source_ids'])) not in furniture]
     result['stats']['visual_candidate_pages']=len(inventory['pages'])
     result['stats'].update(issues=len(result['issues']),
                            issue_kinds=dict(Counter(i['kind'] for i in result['issues'])),
-                           issue_severity=dict(Counter(i['severity'] for i in result['issues'])))
+                           issue_severity=dict(Counter(i['severity'] for i in result['issues'])),
+                           operations=len(operations), paragraph_joins=sum(bool(b.get('join_previous')) for b in result['blocks']))
     return result
