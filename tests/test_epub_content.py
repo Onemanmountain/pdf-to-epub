@@ -3,12 +3,17 @@ import xml.etree.ElementTree as ET
 from engine.epub_content import verify,package_manifest,local
 from engine.epub_package import normalize_global_notes
 from engine.qc import verify_navigation_manifest
+from engine.v050.export import configure_pandoc
 
 
 class ContentManifestTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.pandoc = configure_pandoc()['path']
+
     def build(self,folder,text):
         md=folder/'book.md';epub=folder/'book.epub';md.write_text(text,encoding='utf-8')
-        subprocess.run(['pandoc',str(md),'-f','markdown-smart','-t','epub3','-o',str(epub),'--toc','--resource-path',str(folder)],check=True,capture_output=True)
+        subprocess.run([self.pandoc,str(md),'-f','markdown-smart','-t','epub3','-o',str(epub),'--toc','--resource-path',str(folder)],check=True,capture_output=True)
         return md,epub
 
     def mutate(self,epub,change):
