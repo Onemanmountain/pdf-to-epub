@@ -135,16 +135,16 @@ class LocalEntryPointTests(unittest.TestCase):
             root = Path(tmp)
             config = root / 'config.json'
             configuration(config, provider='nous', enabled=True)
-            python = root / 'python-stub.exe'
-            python.write_bytes(b'mock-identity')
-            client = types.SimpleNamespace(root=root, python=python, timeout=180)
-            module = types.SimpleNamespace(NousVisionClient=Mock(return_value=client))
-            with patch.dict(sys.modules, {'engine.nous_vision': module}), \
-                    patch('engine.v050.review.NousAdapter', return_value='mock-callback'), \
+            with patch.object(cli, 'OpenAICompatClient', autospec=True) as client, \
+                    patch.object(cli, 'CloudReviewAdapter', autospec=True) as adapter, \
                     patch.object(cli, 'run', return_value=report()) as run, contextlib.redirect_stdout(io.StringIO()):
                 cli.main(['--input', tmp, '--review-config', str(config)])
-            self.assertEqual(run.call_args.kwargs['callback'], 'mock-callback')
+            self.assertIs(run.call_args.kwargs['callback'], adapter.return_value)
             self.assertEqual(run.call_args.kwargs['max_calls'], 2)
+            self.assertEqual(client.call_args.kwargs['provider'], 'nous')
+            self.assertIs(run.call_args.kwargs['toc_callback'], client.return_value.chat_text)
+            client.return_value.chat_text.assert_not_called()
+            adapter.return_value.assert_not_called()
 
     def test_implementation_replay_uses_saved_identity_without_service_contact(self):
         settings = resolve_review()

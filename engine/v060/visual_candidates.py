@@ -283,7 +283,7 @@ def detect(document, prepared):
     return result
 
 
-def nominate(prepared, inventory):
+def nominate(prepared, inventory, *, compress_boundaries=True):
     from .local import resolve_high_confidence_boundaries
 
     result=copy.deepcopy(prepared)
@@ -299,7 +299,8 @@ def nominate(prepared, inventory):
             issue['printed_boundary']=inventory['boundaries'][issue['issue_id']]
         kept.append(issue)
     result['issues'] = kept
-    resolve_high_confidence_boundaries(result, inventory)
+    if compress_boundaries:
+        resolve_high_confidence_boundaries(result, inventory)
     for page in inventory['pages']:
         for item in page.get('facsimile', []):
             ids = item['source_ids']

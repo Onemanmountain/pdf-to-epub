@@ -1,4 +1,4 @@
-"""Single-attempt OpenAI-compatible chat transport for text and visual review."""
+"""OpenAI-compatible chat transport for text and visual review."""
 from __future__ import annotations
 
 import base64
@@ -18,6 +18,7 @@ DEFAULT_MODEL = "openai/gpt-6.2-sol"
 NOUS_BASE_URL = "https://inference-api.nousresearch.com/v1"
 ADAPTER = "engine.v060.cloud_client.CloudReviewAdapter"
 _INHERIT = object()
+RETRY_DELAY_SECONDS = 3
 
 
 class CloudTransportError(RuntimeError):
@@ -26,6 +27,11 @@ class CloudTransportError(RuntimeError):
     def __init__(self, kind, *, status=None, retry_after=None):
         self.kind, self.status, self.retry_after = kind, status, retry_after
         super().__init__(f"Cloud transport failed: {kind}" + (f" (HTTP {status})" if status is not None else ""))
+
+    @property
+    def transient(self):
+        return self.kind in {"TimeoutError", "timeout", "URLError", "connection_error"} or (
+            self.kind == "http_error" and self.status in {429, 502, 503, 504})
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -92,31 +98,35 @@ def _strict_json(raw):
     return json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_constant)
 
 
-def _receipt(exc, request, response, started):
+def _receipt(exc, request, response, started, retries=()):
     # v050.run_review consumes these attributes even for a rejected completion.
     exc.review_request = request
     exc.review_response = response
     exc.review_usage = _usage(response)
     exc.review_elapsed_seconds = time.monotonic() - started
     exc.review_inference_started = True
-    exc.review_backend_unavailable = isinstance(exc, CloudTransportError)
+    exc.review_transport_retries = list(retries)
+    exc.review_backend_unavailable = isinstance(exc, CloudTransportError) and exc.kind != "invalid_response_json"
 
 
 class OpenAICompatClient:
-    """Never retry or forward a request to a redirected endpoint."""
+    """Retry an explicitly transient failure at most once, never a redirect."""
 
     def __init__(self, provider="nous", *, base_url=None, api_key=None, api_key_env=None,
                  model=DEFAULT_MODEL, text_model=None, reasoning_effort="low", timeout=180,
-                 hermes_root=None, hermes_python=None):
+                 hermes_root=None, hermes_python=None, max_retries=1):
         if provider not in ("nous", "openai_compat"):
             raise ValueError("cloud provider must be nous or openai_compat")
         if type(timeout) not in (int, float) or not 0 < timeout < math.inf:
             raise ValueError("timeout must be positive and finite")
+        if type(max_retries) is not int or max_retries not in (0, 1):
+            raise ValueError("max_retries must be 0 or 1")
         self.provider = provider
         self.model = _model(model)
         self.text_model = self.model if text_model is None else _model(text_model)
         self.reasoning_effort = _reasoning_effort(reasoning_effort)
         self.timeout = timeout
+        self.max_retries = max_retries
         if provider == "nous":
             from engine.nous_vision import NousVisionClient
 
@@ -145,7 +155,11 @@ class OpenAICompatClient:
             try:
                 return self._nous._send_once("chat", body)
             except NousTransportError as exc:
-                raise CloudTransportError(exc.kind, status=exc.status, retry_after=exc.retry_after) from None
+                # The subprocess serializes exception class names; direct
+                # OpenAI-compatible HTTP already classifies these by type.
+                kind = {"RemoteDisconnected": "connection_error", "ConnectionResetError": "connection_error",
+                        "ConnectionAbortedError": "connection_error", "worker_timeout": "timeout"}.get(exc.kind, exc.kind)
+                raise CloudTransportError(kind, status=exc.status, retry_after=exc.retry_after) from None
         request = urllib.request.Request(
             self.base_url + "/chat/completions", method="POST",
             data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
@@ -166,7 +180,7 @@ class OpenAICompatClient:
             raise CloudTransportError("invalid_response_json") from None
 
     def _chat(self, content, *, model, reasoning_effort, max_output_tokens,
-              json_mode, require_output_usage=False):
+              json_mode, require_output_usage=False, before_retry=None):
         if type(max_output_tokens) is not int or max_output_tokens < 1:
             raise ValueError("max_output_tokens must be a positive integer")
         effort = self.reasoning_effort if reasoning_effort is _INHERIT else _reasoning_effort(reasoning_effort)
@@ -178,8 +192,19 @@ class OpenAICompatClient:
             body["response_format"] = {"type": "json_object"}
         started = time.monotonic()
         response = None
+        retries = []
         try:
-            response = self._send(body)
+            try:
+                response = self._send(body)
+            except CloudTransportError as exc:
+                if not self.max_retries or not exc.transient:
+                    raise
+                retry = dict(kind=exc.kind, status=exc.status)
+                if before_retry is not None and not before_retry(retry):
+                    raise
+                retries.append(retry)
+                time.sleep(RETRY_DELAY_SECONDS)
+                response = self._send(body)
             choices = response.get("choices") if isinstance(response, dict) else None
             if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
                 raise ValueError("cloud response has no valid choices")
@@ -201,10 +226,11 @@ class OpenAICompatClient:
         except Exception as exc:
             if isinstance(exc, CloudTransportError):
                 response = dict(transport_error=exc.kind, status=exc.status, retry_after=exc.retry_after)
-            _receipt(exc, body, response, started)
+            _receipt(exc, body, response, started, retries)
             raise
         return dict(raw=raw, usage=usage, elapsed_seconds=time.monotonic() - started,
-                    model=response.get("model") or model, request=body, response=response)
+                    model=response.get("model") or model, request=body, response=response,
+                    transport_retries=retries)
 
     def chat_text(self, prompt, *, max_output_tokens=4096, json_mode=True, model=None,
                   reasoning_effort=_INHERIT):
@@ -256,11 +282,15 @@ class CloudReviewAdapter:
         return dict(provider=self.client.provider, locality="external", base_url=self.client.base_url,
                     adapter=ADAPTER, model=self.model, text_model=self.client.text_model,
                     reasoning_effort=self.client.reasoning_effort, timeout=self.client.timeout,
+                    max_retries=self.client.max_retries,
                     image_max_edge=self.image_max_edge, supports_full_queue=True,
                     use_compact_protocol=self.use_compact_protocol,
                     protocol=POLICY if self.use_compact_protocol else None)
 
     def __call__(self, prompt, images, *, max_output_tokens):
+        return self.review_with_retry_budget(prompt, images, max_output_tokens=max_output_tokens)
+
+    def review_with_retry_budget(self, prompt, images, *, max_output_tokens, before_retry=None):
         from . import local_protocol
         from .focused_review import FocusedMap
         from engine.v050.review import SCHEMA as BASE_REVIEW_SCHEMA
@@ -289,7 +319,7 @@ class CloudReviewAdapter:
         try:
             result = self.client._chat(content, model=self.model, reasoning_effort=_INHERIT,
                                        max_output_tokens=max_output_tokens, json_mode=True,
-                                       require_output_usage=True)
+                                       require_output_usage=True, before_retry=before_retry)
         except Exception as exc:
             if hasattr(exc, "review_elapsed_seconds"):
                 setattr(exc, "review_elapsed_seconds", time.monotonic() - started)
@@ -304,7 +334,7 @@ class CloudReviewAdapter:
                     raw = json.dumps(base, ensure_ascii=False, separators=(",", ":"))
                 result["raw"] = raw
             except Exception as exc:
-                _receipt(exc, result["request"], result["response"], started)
+                _receipt(exc, result["request"], result["response"], started, result["transport_retries"])
                 raise
         result["elapsed_seconds"] = time.monotonic() - started
         return result

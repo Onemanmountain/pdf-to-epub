@@ -45,7 +45,7 @@ def sample():
         block("section-number", 15, 0, "（一）"),
         block("toc-match", 20, 0, "归来的观测曰记"),
         block("centered", 25, 0, "静夜", bbox=CENTER),
-        block("short-box", 26, 0, "双行标题\n另一行", bbox=(.05, .2, .3, .26)),
+        block("short-box", 26, 0, "双行标题\n另一行", bbox=(.34, .2, .66, .26)),
         block("not-heading", 26, 1, "这一块只是正文；", bbox=CENTER),
         block("three-lines", 27, 0, "一\n二\n三", bbox=CENTER),
         block("two-sentences", 28, 0, "今天阴天。明日放晴。", bbox=CENTER),
@@ -87,7 +87,7 @@ class TocContextTests(unittest.TestCase):
     def test_recalls_ordinal_singletons_and_limits_serialized_prompt(self):
         document, prepared = sample()
         rows = prepared["blocks"]
-        rows.extend(block(f"regular-{i}", 60, i, "普通候选内容" * 5, bbox=(.05, .2, .3, .24)) for i in range(2500))
+        rows.extend(block(f"regular-{i}", 62, i, "普通候选内容" * 5, bbox=CENTER) for i in range(2500))
         rows.extend(block(f"pos-{i}", 61, i, text) for i, text in enumerate(("一", "二", "1", "2", "附录", "序", "小引", "后记", "编后记")))
         rows.append(chapter("late-heading", 99, 1, "封底补记" + "字" * 160))
         ctx = collect_toc_context(document, prepared)
@@ -98,6 +98,22 @@ class TocContextTests(unittest.TestCase):
         self.assertEqual(len(ctx["candidates"][ids["late-heading"]]["text"]), 120)
         self.assertLessEqual(len(json.dumps(ctx["candidates"], separators=(",", ":"), ensure_ascii=False)), 80_000)
         self.assertLessEqual(max(len(c[edge]) for c in ctx["candidates"] for edge in ("prev_snippet", "next_snippet")), 40)
+
+    def test_geometry_and_prose_filters_preserve_strong_structure_evidence(self):
+        wide = (.15, .2, .85, .24)
+        narrow_left = (.10, .2, .32, .24)
+        rows = [block(sid, 20, i, text, bbox=box) for i, (sid, text, box) in enumerate([
+            ('full-width', '普通文字不因中点在版心就成为标题', wide),
+            ('left-dialogue', '“且慢”', narrow_left), ('left-plain', '普通短行', narrow_left),
+            ('center-dialogue', '「且慢」', CENTER), ('center-sentence', '接着说下去！', CENTER),
+            ('center-date', '2020 年秋', CENTER), ('center-number', '50 人', CENTER),
+            ('center-title', '行旅纪事', CENTER), ('ordinal', '二', narrow_left),
+            ('contents', '本行须由目录任务裁定。', wide), ('toc-match', '山中回声！', wide)])]
+        rows += [chapter('existing-heading', 20, 30, '“仍是待判断标题”', bbox=wide),
+                 block('printed', 1, 0, '山中回声！…… 17', role='toc')]
+        context = collect_toc_context(dict(page_count=40), dict(blocks=rows, issues=[issue('contents_like_page', 'contents')]))
+        self.assertEqual(set(reverse(context)), {'center-title', 'ordinal', 'contents', 'toc-match', 'existing-heading'})
+        self.assertFalse(context['candidates'][reverse(context)['existing-heading']]['centered'])
 
     def test_printed_context_is_truncated_even_with_escaped_content(self):
         rows = [block(str(page), page, 0, '"\\目录长行' * 900, role="toc") for page in range(18)]
@@ -152,6 +168,10 @@ class TocPlanningTests(unittest.TestCase):
         self.assertEqual(report["rejected_changes"], [])
 
     def test_sparse_plan_rejects_conflicts_forbidden_fields_levels_and_prose(self):
+        # Exercise the consumer's independent defense with an intentionally stale candidate map.
+        prose_id = len(self.context['candidates'])
+        self.context['source_ids'][prose_id] = 'two-sentences'
+        self.ids['two-sentences'] = prose_id
         plan = dict(demote_to_body=[self.action("inset"), self.action("dialogue", text="改写"), {"id": True, "reason": "bool"}],
                     set_heading=[self.action("inset", level=2), self.action("section-number", level=True),
                                  self.action("centered", level=5), self.action("two-sentences", level=1),

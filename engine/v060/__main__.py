@@ -1,10 +1,12 @@
 """Daily v060 entry point with local rules and explicitly budgeted review."""
 import argparse
+from functools import partial
 import json
 from pathlib import Path
 import time
 from engine.v050.document import ingest, digest, save_json
 from .runner import run
+from .cloud_client import CloudReviewAdapter, OpenAICompatClient
 from .local import PASSES, normalize_passes
 from .review_config import resolve_review
 from . import __version__
@@ -45,8 +47,10 @@ def main(argv=None):
     parser.add_argument("--legacy-dir")
     parser.add_argument("--legacy-manual")
     parser.add_argument("--legacy-seed", type=int)
-    parser.add_argument("--review", choices=("offline", "ollama", "nous"), default=None,
-                        help="Defaults to review_config.json; nous additionally requires manual file enablement")
+    parser.add_argument("--review", choices=("offline", "ollama", "nous", "openai_compat"), default=None,
+                        help="Defaults to review_config.json; cloud providers require file enablement")
+    parser.add_argument("--no-global-toc", action="store_true", help="Disable cloud book-wide table of contents planning")
+    parser.add_argument("--no-punctuation-normalize", action="store_true", help="Preserve half-width punctuation in Chinese prose")
     parser.add_argument("--review-config", help="Review JSON file; defaults to repository review_config.json")
     parser.add_argument("--model")
     parser.add_argument("--max-calls", type=int)
@@ -109,8 +113,9 @@ def main(argv=None):
         parser.error("physical page and boundary numbers start at one")
     callback, model, transport = None, "offline", None
     image_loader = None
+    toc_callback = None
+    global_toc = False
     if settings["provider"] == "ollama":
-        from functools import partial
         from .local_images import render_local_images, POLICY as IMAGE_POLICY
         image_loader = partial(render_local_images, max_edge=settings["image_max_edge"])
         from .ollama_review import OllamaAdapter, ADAPTER
@@ -132,16 +137,18 @@ def main(argv=None):
         else:
             transport = callback.preflight()
             transport.update(image_policy=IMAGE_POLICY, image_max_edge=settings["image_max_edge"])
-    elif settings["provider"] == "nous":
-        from engine.nous_vision import NousVisionClient
-        from engine.v050.review import NousAdapter
-        client = NousVisionClient(model=settings["model"], hermes_root=settings["hermes_root"],
-                                  python=settings["hermes_python"], timeout=180)
-        callback, model = NousAdapter(client), settings["model"]
-        worker = Path(__file__).resolve().parents[1] / "nous_bridge.py"
-        transport = dict(adapter="engine.v050.review.NousAdapter", hermes_root=str(client.root),
-                         python=str(client.python), python_sha256=digest(client.python.read_bytes()),
-                         worker=str(worker), worker_sha256=digest(worker.read_bytes()), timeout=client.timeout)
+    elif settings["provider"] in {"nous", "openai_compat"}:
+        from .local_images import render_local_images
+        client = OpenAICompatClient(**{key: settings.get(key) for key in (
+            "provider", "model", "text_model", "reasoning_effort", "timeout", "base_url",
+            "api_key", "api_key_env", "hermes_root", "hermes_python")})
+        callback = CloudReviewAdapter(client, use_compact_protocol=settings["use_compact_protocol"],
+                                      image_max_edge=settings["image_max_edge"])
+        model, transport = settings["model"], callback.transport_identity()
+        image_loader = partial(render_local_images, max_edge=settings["image_max_edge"])
+        global_toc = settings["global_toc"] and not args.no_global_toc and not args.resume_implementation_update
+        if global_toc:
+            toc_callback = client.chat_text
     folder, parse_record = args.input, None
     if folder is None:
         destination = Path(args.outdir).resolve().with_name(Path(args.outdir).name + "-parser")
@@ -176,7 +183,9 @@ def main(argv=None):
                  augmentation=args.augmentation, augmentation_sha256=args.augmentation_sha256,
                  layout_decisions=args.layout_decisions, layout_decisions_sha256=args.layout_decisions_sha256,
                  legacy_dir=args.legacy_dir, legacy_manual=args.legacy_manual, legacy_seed=args.legacy_seed,
-                 ingest_receipt=parse_record, resume_implementation_update=args.resume_implementation_update)
+                 ingest_receipt=parse_record, resume_implementation_update=args.resume_implementation_update,
+                 toc_callback=toc_callback, global_toc=global_toc,
+                 normalize_punctuation=not args.no_punctuation_normalize)
     print(json.dumps(result_summary(report, args.outdir), ensure_ascii=False))
     return 0
 

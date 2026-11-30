@@ -10,6 +10,7 @@ import unicodedata
 
 from engine.v050.local import _box
 from .cloud_client import _strict_json
+from .printed_layout import heading_evidence
 
 _TOC_ROLES = {"toc", "toc_entry"}
 _HEADING_ISSUES = {"embedded_heading", "dialogue_heading"}
@@ -21,6 +22,8 @@ _ORDINAL = re.compile(
 )
 _FOLIO = re.compile(r"^(.+?)(?:[.·…⋯]{2,}\s*|\s+)(?:\d{1,5}|[ivxlcdm]{1,8})\s*$", re.I)
 _MULTI_SENTENCE = re.compile(r"(?:\n\s*\n|[。！？!?；;]|\.(?!\d))[^\w]*\w")
+_PROSE_START = re.compile(r'^[“"「『]|^\d{2,4}\s*[年月日号页]|^\d+\s*[%元岁个次倍人]')
+_SENTENCE_END = re.compile(r'[。！？!?…—]$')
 _ACTIONS = dict(demote_to_body={"id", "reason"}, demote_to_subtitle={"id", "parent_id", "reason"},
                 set_heading={"id", "level", "reason"}, set_toc={"id", "reason"})
 _MAX_TOC_CHARS = 14_000
@@ -102,10 +105,11 @@ def collect_toc_context(document, prepared, *, title="", author="") -> dict[str,
     for i, block in enumerate(visible):
         text, role, sid = block["text"].strip(), block["role"], block["source_id"]
         box = _box(block)
-        centered = bool(box and abs((box[0] + box[2]) / 2 - .5) <= .08)
+        centered = bool(box and box[2] - box[0] <= .58 and box[0] >= .21 and box[2] <= .79
+                        and abs((box[0] + box[2]) / 2 - .5) <= .08)
         if role == "heading":
             priority = 0
-        elif role in _TOC_ROLES and sid in contents_targets:
+        elif role in {"body", *_TOC_ROLES} and sid in contents_targets:
             # A local pass may already have marked the rows implicated by this issue.
             priority = 1
         elif role == "body" and _is_short_title(text):
@@ -114,10 +118,10 @@ def collect_toc_context(document, prepared, *, title="", author="") -> dict[str,
                           (key in toc_deletions or bool(_deletions(key) & fuzzy_keys)) for key in keys)
             if matches:
                 priority = 1
-            elif centered or _ORDINAL.match(_normalize(text)):
+            elif (not _PROSE_START.match(_normalize(text)) and not _SENTENCE_END.search(text)
+                  and not _MULTI_SENTENCE.search(text)
+                  and (centered or len(text) <= 24 and _ORDINAL.match(_normalize(text)))):
                 priority = 2
-            elif box and box[2] - box[0] <= .33:
-                priority = 3
             else:
                 continue
         else:
@@ -196,6 +200,19 @@ def apply_toc_plan(prepared, context, plan) -> dict[str, Any]:
                           if isinstance(row, dict) and type(row.get("id")) is int)
     approved, overrides, changes, rejected = {}, {}, [], []
     confirmations = []
+    # A chapter-membership decision must not discard locally established
+    # in-chapter typography. The text callback cannot authorize this role;
+    # use the same independent printed-context check as visual review.
+    insets = {}
+    for issue in prepared.get("issues", []):
+        if issue["kind"] == "embedded_heading":
+            title = next((blocks[sid] for sid in issue["source_ids"]
+                          if sid in blocks and blocks[sid]["role"] == "heading"), None)
+            if title is None:
+                continue
+            evidence = heading_evidence(dict(issue, page=title["page"], kinds=[issue["kind"]]), prepared["blocks"])
+            if evidence and evidence["role"] == "inset_title":
+                insets[evidence["source_id"]] = evidence
 
     def reject(action, number, reason):
         rejected.append(dict(action=action, id=number if type(number) is int else None, reason=reason))
@@ -244,7 +261,10 @@ def apply_toc_plan(prepared, context, plan) -> dict[str, Any]:
             elif action == "demote_to_subtitle":
                 subtitles.append((number, row))
             elif block["role"] == "heading":
-                accept(action, number, row, dict(role="body", level=None))
+                evidence = insets.get(numbers[number])
+                accept(action, number, row, dict(role="inset_title" if evidence else "body", level=None))
+                if evidence:
+                    changes[-1]["printed_heading_evidence"] = evidence
             else:
                 reject(action, number, "body demotion requires a heading")
     subtitle_ids = {number for number, _ in subtitles}
@@ -283,11 +303,13 @@ def plan_book_toc(document, prepared, text_callback, *, title="", author="", max
         request = getattr(exc, "review_request", None)
         return _result(_report(context, "call_failed", model=request.get("model") if isinstance(request, dict) else None,
                                error=f"{type(exc).__name__}: {exc}", usage=getattr(exc, "review_usage", None),
-                               elapsed_seconds=getattr(exc, "review_elapsed_seconds", time.monotonic() - started)))
+                               elapsed_seconds=getattr(exc, "review_elapsed_seconds", time.monotonic() - started),
+                               transport_retries=getattr(exc, "review_transport_retries", [])))
     metadata = {"elapsed_seconds": time.monotonic() - started}
     try:
         if isinstance(response, dict):
-            metadata.update({k: response[k] for k in ("model", "usage", "elapsed_seconds") if response.get(k) is not None})
+            metadata.update({k: response[k] for k in ("model", "usage", "elapsed_seconds", "transport_retries")
+                             if response.get(k) is not None})
             # Verify the actual completion, even if the client also supplied a parsed copy.
             plan = _strict_json(response["raw"]) if "raw" in response else response["parsed"]
         else:

@@ -172,7 +172,7 @@ def decode(raw, inverse):
         return focused_review.decode(raw, inverse)
     if inverse is None:
         return raw
-    result = json.loads(raw)
+    result = json.loads(raw, object_pairs_hook=focused_review._unique)
     if not isinstance(result, dict) or set(result) != {"checked", "decisions", "systemic", "source_layouts", "source_additions"}:
         raise ValueError("invalid compact local response fields")
     checked, decisions = result["checked"], result["decisions"]
