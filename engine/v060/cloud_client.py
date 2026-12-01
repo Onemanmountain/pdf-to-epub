@@ -293,7 +293,8 @@ class OpenAICompatClient:
         effort = self.reasoning_effort if reasoning_effort is _INHERIT else _reasoning_effort(reasoning_effort)
         body: dict[str, Any] = dict(model=model, messages=[dict(role="user", content=content)],
                                    max_completion_tokens=max_output_tokens, stream=False)
-        if effort not in (None, "none"):
+        if effort is not None and (effort != "none" or self.provider == "nous"):
+            # Nous honors the explicit standard field, not reasoning.enabled.
             body["reasoning_effort"] = effort
         if json_mode:
             body["response_format"] = {"type": "json_object"}
@@ -342,7 +343,7 @@ class OpenAICompatClient:
 
     def chat_text(self, prompt, *, max_output_tokens=4096, json_mode=True, model=None,
                   reasoning_effort=_INHERIT):
-        """Use the configured text model; explicit None or 'none' omits effort."""
+        """Use the configured text model. None omits effort; Nous supports explicit 'none'."""
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("chat prompt must be nonempty text")
         result = self._chat(prompt, model=self.text_model if model is None else _model(model),

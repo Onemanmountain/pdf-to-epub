@@ -150,7 +150,7 @@ class CloudClientTests(unittest.TestCase):
 
     def test_retry_exhaustion_and_nontransient_failures(self):
         for failure, sends, error in [
-            (URLError('reset'), 2, CloudTransportError),
+            (URLError('reset'), 3, CloudTransportError),
             (HTTPError('https://example.invalid', 401, 'error', Message(), io.BytesIO()), 1, CloudTransportError),
             (HTTPError('https://example.invalid', 302, 'redirect', Message(), io.BytesIO()), 1, CloudTransportError),
             (io.BytesIO(b'{bad json'), 1, CloudTransportError),
@@ -194,9 +194,9 @@ class CloudClientTests(unittest.TestCase):
             client.chat_text("prompt", model="custom", reasoning_effort="none")
         self.assertEqual(caught.exception.status, 429)
         self.assertEqual(vars(caught.exception)["review_request"]["model"], "custom")
-        self.assertNotIn("reasoning_effort", vars(caught.exception)["review_request"])
-        self.assertEqual(constructor.return_value._send_once.call_count, 3)
-        sleep.assert_called_once_with(3)
+        self.assertEqual(vars(caught.exception)["review_request"]["reasoning_effort"], "none")
+        self.assertEqual(constructor.return_value._send_once.call_count, 4)
+        self.assertEqual([c.args for c in sleep.call_args_list], [(3,), (6,)])
         self.open.assert_not_called()
 
     def test_visual_noncompact_resize_order_and_stats(self):
@@ -346,7 +346,9 @@ class CloudConfigTests(unittest.TestCase):
         self.write_config("openai_compat", openai_compat=options, global_toc=False)
         got = resolve_review(self.path, model="override")
         self.assertEqual(got, dict(options, model="override", provider="openai_compat", global_toc=False,
-                                   base_url="https://example.invalid/v1"))
+                                   base_url="https://example.invalid/v1", max_workers=3,
+                                   text_screen=dict(enabled=False, provider="openai_compat", model="override",
+                                       reasoning_effort="none", max_candidates=30, chunk_chars=3000, max_workers=3)))
         self.assertFalse(resolve_review(self.path, review="offline")["global_toc"])
         self.write_config("offline", global_toc=True)
         self.assertTrue(resolve_review(self.path)["global_toc"])

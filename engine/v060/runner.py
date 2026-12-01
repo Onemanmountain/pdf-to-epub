@@ -28,6 +28,7 @@ from .visual_candidates import detect, nominate
 from .phrase_loops import record_loops
 from .reporting import classify_findings, write_findings
 from .toc_planner import plan_book_toc
+from .text_screen import screen_book_text, verify_screen_findings
 
 
 TOC_OUTPUT_TOKENS = 8192
@@ -235,6 +236,35 @@ def _toc_costs(costs, stage, new_call, transport):
         costs["local_compute_cost"] = "unknown"
 
 
+def _screen_costs(costs, name, stage, provider):
+    calls = stage['calls']
+    usage = stage['usage']
+    tokens = usage['total_tokens']
+    if tokens is None:
+        tokens = (usage['input_tokens'] or 0) + (usage['output_tokens'] or 0)
+    costs.update({name + '_calls': calls, name + '_tokens': tokens,
+                  name + '_elapsed_seconds': stage['elapsed_seconds']})
+    for key in ('model_calls', 'project_api_calls'):
+        costs[key] += calls
+        costs['new_' + key] += calls
+    if provider == 'ollama':
+        costs['local_model_calls'] += calls
+        costs['new_local_model_calls'] += calls
+        if calls:
+            costs['local_compute_cost'] = 'unknown'
+    elif provider in {'nous', 'openai_compat'}:
+        costs['external_api_calls'] += calls
+        costs['new_external_api_calls'] += calls
+        if calls:
+            costs['project_api_cost'] = 'unknown'
+    else:
+        costs['unclassified_model_calls'] += calls
+    costs['known_tokens'] += tokens
+    costs['request_duration_seconds'] += stage['duration_seconds']
+    costs['unknown_usage_calls'] += usage['unknown_usage_calls']
+    costs['failed_calls'] += stage['failed_calls']
+
+
 def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
         make_epub=True, sample_pages=0, seed=0, manual_decisions=None,
         callback=None, model="offline", max_calls=0, max_output_tokens=0, max_input_tokens=None,
@@ -242,9 +272,17 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
         transport_identity=None, augmentation=None, augmentation_sha256=None,
         legacy_dir=None, legacy_manual=None, legacy_seed=None, ingest_receipt=None,
         layout_decisions=None, layout_decisions_sha256=None, runtime_review=True, visual_detection=False,
-        resume_implementation_update=False, toc_callback=None, global_toc=False, normalize_punctuation=False):
+        resume_implementation_update=False, toc_callback=None, global_toc=False, normalize_punctuation=False,
+        max_workers=1, text_screen=False, screen_callback=None, screen_vision_callback=None, screen_config=None):
     """Opt-in local pipeline; external review retains the original explicit budgets."""
     started = time.monotonic()
+    use_screen = bool(text_screen and screen_callback is not None and screen_vision_callback is not None
+                      and not resume_implementation_update)
+    screen_config = {key: (screen_config or {}).get(key, default) for key, default in dict(
+        max_workers=max_workers, max_candidates=30, chunk_chars=3000, image_max_edge=1200).items()} | {
+        key: screen_config[key] for key in ('provider', 'model', 'reasoning_effort', 'base_url', 'endpoint',
+                                           'hermes_root', 'hermes_python', 'timeout', 'num_ctx', 'keep_alive')
+        if screen_config and key in screen_config}
     out, source_root = Path(outdir).resolve(), Path(folder).resolve()
     if out == source_root or source_root.is_relative_to(out) or out.is_relative_to(source_root):
         raise ValueError("experiment output must be separate from parser inputs")
@@ -267,6 +305,7 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
                 ingest_resource_cost=ingest_receipt.get("resource_cost", "unknown"))
         save_json(attempt_path, attempt)
         report, toc_stage, new_toc_call = None, {}, 0
+        screen_ledger = {}
         try:
             selected = normalize_passes(passes)
             contract_path = Path(contract).resolve()
@@ -324,6 +363,11 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
                 config["global_toc"] = True
             if normalize_punctuation:
                 config["normalize_punctuation"] = True
+            if use_screen:
+                config['text_screen'] = screen_config
+            elif resume_implementation_update and previous_identity and 'text_screen' in previous_identity['configuration']:
+                # Replay must not re-run screening or silently overwrite its verified corrections.
+                raise ValueError('implementation update replay of text-screened jobs is not supported; use a separate output')
             identity = dict(contract="v060_runtime_pipeline_v1" if runtime_review else "v060_offline_experiment_v1", input_digest=document["input_digest"],
                             input_hashes=document["input_hashes"], acceptance_contract=contract_info,
                             configuration=config, configuration_sha256=digest(canonical(config)),
@@ -355,7 +399,7 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
             stage = time.monotonic()
             automatic = record_loops(prepare(document, selected))
             local_elapsed = time.monotonic() - stage
-            toc_overrides, toc_events = {}, {}
+            toc_overrides, toc_events, blank_events = {}, {}, {}
             if use_toc:
                 toc_path = artifacts / "toc-plan.json"
                 saved_toc = previous_job.get("artifacts", {}).get("toc_plan")
@@ -387,6 +431,8 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
                 save_json(artifacts / 'visual-candidates.json', inventory)
                 uncompressed = nominate(automatic, inventory, compress_boundaries=False)
                 automatic = nominate(automatic, inventory)
+                blank_events = {op["issue_id"]: op for op in automatic["operations"]
+                                if op.get("op") == "blank_unparsed_page" and op.get("issue_id")}
                 def task_counts(plan):
                     tasks = plan_tasks(document, plan, sample_pages, seed, include_low=True,
                                        review_pages=review_pages, review_boundaries=review_boundaries)
@@ -438,7 +484,7 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
                                   manual_decisions=manual_decisions, task_ids=selected_tasks, image_loader=image_loader,
                                   review_pages=review_pages, review_boundaries=review_boundaries, protocol=runtime,
                                   preserve_attempt_receipts=resume_implementation_update, local_queue=full_queue,
-                                  defer_contents=defer_contents)
+                                  defer_contents=defer_contents, max_workers=max_workers)
             reviewed["pending"] = [item for item in reviewed["pending"] if item.get("task_id") not in eligible]
             reviewed["stats"]["pending_units"] = len(reviewed["pending"])
             reviewed["legacy_confirmed_task_ids"] = sorted(eligible)
@@ -464,9 +510,11 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
                 combined = dict(blocks=reviewed["blocks"], operations=history["reviewed"]["operations"] + reviewed["operations"])
                 prepared = _after_review(document, selected, combined, layout_receipt, base_structure_overrides=toc_overrides)
             if prepared is not automatic:
-                _resolve_toc_issues(prepared, toc_events)
+                _resolve_toc_issues(prepared, toc_events | blank_events)
             seen_issues = {issue['issue_id'] for issue in automatic['issues']}
             seen_issues.update(raw_id for issue in automatic['issues'] for raw_id in issue.get('raw_loop_issue_ids', []))
+            seen_issues.update(op['issue_id'] for op in automatic['operations']
+                               if op.get('op') in {'blank_unparsed_page', 'v060_high_confidence_boundary'} and op.get('issue_id'))
             # Recompute the contents-page question after targeted insertions. Reuse the
             # same attempt directory and cumulative budgets for newly detected issues.
             if defer_contents:
@@ -486,13 +534,13 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
                         per_call_output_tokens=per_call_output_tokens, sample_pages=0, seed=seed,
                         task_ids=follow_ids, image_loader=image_loader, local_queue=True,
                         protocol=RuntimeProtocol(document, out / "review", layout_receipt),
-                        preserve_attempt_receipts=resume_implementation_update)
+                        preserve_attempt_receipts=resume_implementation_update, max_workers=max_workers)
                     for field in ('tasks','decisions','pending','operations','expansion_proposals'):
                         reviewed[field].extend(x for x in follow[field] if x['task_id'] in follow_ids)
                     reviewed['blocks'] = follow['blocks']
                     if follow['operations']:
                         prepared = _after_review(document, selected, reviewed, layout_receipt, base_structure_overrides=toc_overrides)
-                        _resolve_toc_issues(prepared, toc_events)
+                        _resolve_toc_issues(prepared, toc_events | blank_events)
                     for field in ('calls','failed_calls','duration_seconds','reserved_output_tokens','input_tokens','output_tokens','estimated_input_tokens','unknown_usage_calls'):
                         if field in follow['stats']: reviewed['stats'][field] = follow['stats'][field]
                     for field in ('new_calls','cache_hits','confirmed_units'):
@@ -507,6 +555,29 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
                 save_json(out/'review/review-result.json',reviewed)
             if visual_detection:
                 prepared['embedded_folios']={f['source_id']:f for f in inventory.get('embedded_folios',[])}
+            if use_screen:
+                stage = time.monotonic()
+                screen = screen_book_text(document, prepared, screen_callback, **{key: screen_config[key] for key in (
+                    'max_workers', 'max_candidates', 'chunk_chars')})
+                screen_ledger['text_screen'] = (screen['report'], screen_config.get('provider'))
+                screen_path = artifacts / 'text-screen.json'
+                screen_artifact = dict(screen=screen)
+                save_json(screen_path, screen_artifact)
+                report['artifacts']['text_screen'] = str(screen_path)
+                screen_stage = report['stages']['text_screen'] = dict(screen=screen['report'])
+                verified = verify_screen_findings(document, prepared, screen['findings'], screen_vision_callback,
+                    max_workers=max_workers, image_max_edge=screen_config['image_max_edge'], confirm_edits=True)
+                screen_ledger['text_screen_vision'] = (verified['report'], transport.get('provider'))
+                operations = verified['operations']
+                updated = {op['source_id'] for op in operations}
+                prepared['blocks'] = verified['blocks']
+                prepared.setdefault('reviewed_text_hashes', {}).update({b['source_id']: digest(b['text'])
+                    for b in verified['blocks'] if b['source_id'] in updated})
+                prepared['operations'].extend(operations)
+                prepared['stats']['operations'] = len(prepared['operations'])
+                screen_artifact.update(vision={key: verified[key] for key in ('results', 'report', 'operations')})
+                save_json(screen_path, screen_artifact)
+                screen_stage.update(vision=verified['report'], elapsed_seconds=time.monotonic() - stage)
             save_json(artifacts / "final-plan.json", prepared)
             stage = time.monotonic()
             output = export_book(document, prepared, artifacts / "output", title=title, author=author, make_epub=make_epub,
@@ -532,6 +603,7 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
             origins = CounterOrigin(reviewed["decisions"])
             assisted = bool(manual_decisions or augmentation or legacy_dir or layout_decisions)
             model_execution = bool(reviewed["stats"]["calls"] or origins["model"] or
+                                   any(s['calls'] for s, _ in screen_ledger.values()) or
                                    toc_stage and toc_stage["status"] != "skipped_no_candidates")
             pending = list(reviewed["pending"])
             if history:
@@ -576,6 +648,8 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
             usage, ledger_errors = _review_usage(out / "review/attempts")
             attempt["costs"].update(review_costs(usage, initial_paid_calls, transport_identity))
             _toc_costs(attempt["costs"], toc_stage, new_toc_call, transport_identity)
+            for name, (screen_stats, provider) in screen_ledger.items():
+                _screen_costs(attempt['costs'], name, screen_stats, provider)
             if ledger_errors:
                 attempt["review_ledger_errors"] = ledger_errors
             attempt["elapsed_seconds"] = time.monotonic() - started

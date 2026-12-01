@@ -17,6 +17,8 @@ HOST = 'inference-api.nousresearch.com'
 BASE = f'https://{HOST}/v1'
 _STALE = (http.client.BadStatusLine, http.client.CannotSendRequest,
           http.client.ResponseNotReady, ConnectionError)
+# Preserve the supported legacy urllib request header in the persistent transport.
+_USER_AGENT = f'Python-urllib/{sys.version_info.major}.{sys.version_info.minor}'
 
 
 def _resolver(hermes_root):
@@ -108,7 +110,8 @@ class _PersistentBridge:
                 if reused:
                     conn.sock.settimeout(timeout)
                 conn.request(method, '/v1' + path, body=data, headers={
-                    'Content-Type': 'application/json', 'Authorization': 'Bearer ' + self.key})
+                    'Content-Type': 'application/json', 'Authorization': 'Bearer ' + self.key,
+                    'User-Agent': _USER_AGENT})
                 with conn.getresponse() as response:
                     response_started = True
                     if not 200 <= response.status < 300:
