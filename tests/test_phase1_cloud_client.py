@@ -139,6 +139,7 @@ class CloudClientTests(unittest.TestCase):
             with self.subTest(failure=type(failure)), patch('engine.v060.cloud_client.time.sleep') as sleep, \
                     patch('engine.v060.cloud_client.time.monotonic', side_effect=[10, 14]):
                 self.open.reset_mock()
+                self.client._cooldown_until = 0.0
                 self.open.side_effect = [failure, io.BytesIO(json.dumps(completion()).encode())]
                 result = self.client.chat_text('test retry')
                 self.assertEqual(self.open.call_count, 2)
@@ -146,7 +147,7 @@ class CloudClientTests(unittest.TestCase):
                 self.assertEqual((first.full_url, first.data), (second.full_url, second.data))
                 self.assertEqual(result['elapsed_seconds'], 4)
                 self.assertEqual(len(result['transport_retries']), 1)
-                sleep.assert_called_once_with(3)
+                sleep.assert_called_once_with(6.0 if getattr(failure, 'code', None) == 429 else 3)
 
     def test_retry_exhaustion_and_nontransient_failures(self):
         for failure, sends, error in [
@@ -195,9 +196,56 @@ class CloudClientTests(unittest.TestCase):
         self.assertEqual(caught.exception.status, 429)
         self.assertEqual(vars(caught.exception)["review_request"]["model"], "custom")
         self.assertEqual(vars(caught.exception)["review_request"]["reasoning_effort"], "none")
-        self.assertEqual(constructor.return_value._send_once.call_count, 4)
-        self.assertEqual([c.args for c in sleep.call_args_list], [(3,), (6,)])
+        self.assertEqual(constructor.return_value._send_once.call_count, 6)
+        self.assertEqual([c.args for c in sleep.call_args_list], [(3.0,), (3.0,), (3.0,), (3.0,)])
         self.open.assert_not_called()
+
+    def test_rate_limit_backoff_retry_after_and_shared_cooldown(self):
+        from datetime import datetime, timedelta, timezone
+        from email.utils import format_datetime
+        from engine.nous_bridge import _sanitize_retry_after
+
+        self.assertEqual(_sanitize_retry_after("12"), "12")
+        self.assertEqual(_sanitize_retry_after("90"), "60")
+        self.assertIsNone(_sanitize_retry_after("bad-header-token"))
+        future = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=10), usegmt=True)
+        parsed = float(_sanitize_retry_after(future))
+        self.assertTrue(7.0 <= parsed <= 11.0)
+
+        self.open.side_effect = [HTTPError("https://example.invalid", 429, "rate limit", Message(), io.BytesIO())
+                                 for _ in range(5)]
+        with patch("engine.v060.cloud_client.time.sleep") as sleep, self.assertRaises(CloudTransportError):
+            self.client.chat_text("rate limit backoff")
+        self.assertEqual([c.args for c in sleep.call_args_list], [(6.0,), (12.0,), (24.0,), (48.0,)])
+
+        headers = Message()
+        headers["Retry-After"] = future
+        self.open.reset_mock()
+        self.open.side_effect = [
+            HTTPError("https://example.invalid", 429, "rate limit", headers, io.BytesIO()),
+            io.BytesIO(json.dumps(completion()).encode()),
+        ]
+        self.client._cooldown_until = 0.0
+        with patch("engine.v060.cloud_client.time.sleep") as sleep:
+            self.client.chat_text("http date retry-after")
+        self.assertEqual(sleep.call_count, 1)
+        self.assertTrue(7.0 <= sleep.call_args.args[0] <= 11.0)
+
+        self.open.reset_mock()
+        self.open.side_effect = [io.BytesIO(json.dumps(completion()).encode())]
+        with patch("engine.v060.cloud_client.time.sleep") as sleep:
+            self.client.chat_text("shared cooldown wait")
+        self.assertEqual(sleep.call_count, 1)
+        self.assertGreater(sleep.call_args.args[0], 0.0)
+
+        with patch.dict(os.environ, {"PHASE1_TEST_KEY": "dummy-offline-key"}):
+            zero = OpenAICompatClient("openai_compat", base_url="https://example.invalid/v1/",
+                                      api_key_env="PHASE1_TEST_KEY", max_retries=0)
+        self.open.reset_mock()
+        self.open.side_effect = [HTTPError("https://example.invalid", 429, "rate limit", Message(), io.BytesIO())]
+        with patch("engine.v060.cloud_client.time.sleep") as sleep, self.assertRaises(CloudTransportError):
+            zero.chat_text("no retry when max_retries=0")
+        sleep.assert_not_called()
 
     def test_visual_noncompact_resize_order_and_stats(self):
         self.wire_response(completion(usage=dict(input_tokens=17, output_tokens=5)))

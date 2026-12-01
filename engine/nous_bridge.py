@@ -4,6 +4,8 @@ Only request/response JSON crosses stdin/stdout; credentials never leave this
 process. No book or credential is placed on a command line.
 """
 import contextlib
+from datetime import datetime, timezone
+import email.utils
 import http.client
 import io
 import json
@@ -41,11 +43,34 @@ def _route(action):
     raise ValueError('unsupported Nous bridge action')
 
 
+def _sanitize_retry_after(value):
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            parsed = email.utils.parsedate_to_datetime(text)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            seconds = (parsed - datetime.now(timezone.utc)).total_seconds()
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if not math.isfinite(seconds) or seconds <= 0:
+        return None
+    clamped = min(60.0, max(0.5, seconds))
+    return str(int(clamped)) if clamped.is_integer() else f'{clamped:.2f}'
+
+
 def _http_error(status, payload, retry_after):
     result = {'bridge_error': 'http_error', 'status': status,
               'upstream_body': payload.decode('utf-8', errors='replace')}
-    if retry_after is not None:
-        result['retry_after'] = retry_after
+    clean = _sanitize_retry_after(retry_after)
+    if clean is not None:
+        result['retry_after'] = clean
     return result
 
 
@@ -144,8 +169,9 @@ class _PersistentBridge:
         if not 200 <= status < 300:
             # Do not relay arbitrary diagnostics/headers that could echo secrets or input.
             error = {'bridge_error': 'http_error', 'status': status}
-            if retry_after is not None and retry_after.isascii() and retry_after.isdecimal():
-                error['retry_after'] = retry_after
+            clean = _sanitize_retry_after(retry_after)
+            if clean is not None:
+                error['retry_after'] = clean
             return error
         # A provider response is not an opportunity to expose the authorization header.
         payload = payload.replace(self.key.encode('ascii'), b'[redacted]')

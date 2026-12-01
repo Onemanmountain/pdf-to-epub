@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import base64
 from contextlib import contextmanager
+from datetime import datetime, timezone
+import email.utils
 import http.client
 import io
 import json
@@ -23,6 +25,40 @@ NOUS_BASE_URL = "https://inference-api.nousresearch.com/v1"
 ADAPTER = "engine.v060.cloud_client.CloudReviewAdapter"
 _INHERIT = object()
 RETRY_DELAY_SECONDS = 3
+RATE_LIMIT_EXTRA_RETRIES = 2
+RATE_LIMIT_BASE_DELAY = 6.0
+RATE_LIMIT_MAX_DELAY = 60.0
+
+
+def _parse_retry_after(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        seconds = float(value)
+    elif isinstance(value, str) and value.strip():
+        text = value.strip()
+        try:
+            seconds = float(text)
+        except ValueError:
+            try:
+                parsed = email.utils.parsedate_to_datetime(text)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                seconds = (parsed - datetime.now(timezone.utc)).total_seconds()
+            except (TypeError, ValueError, OverflowError):
+                return None
+    else:
+        return None
+    if not math.isfinite(seconds) or seconds <= 0:
+        return None
+    return min(RATE_LIMIT_MAX_DELAY, max(1.0, seconds))
+
+
+def _retry_delay(exc, attempt):
+    if exc.kind == "http_error" and exc.status == 429:
+        parsed = _parse_retry_after(exc.retry_after)
+        if parsed is not None:
+            return parsed
+        return min(RATE_LIMIT_MAX_DELAY, RATE_LIMIT_BASE_DELAY * (2 ** attempt))
+    return RETRY_DELAY_SECONDS * (2 ** attempt)
 
 
 class CloudTransportError(RuntimeError):
@@ -229,6 +265,8 @@ class OpenAICompatClient:
         self.max_retries, self.max_workers = max_retries, max_workers
         self.persistent_bridge = provider == "nous" and persistent_bridge
         self._closed = False
+        self._cooldown_lock = threading.Lock()
+        self._cooldown_until = 0.0
         if provider == "nous":
             from engine.nous_vision import NousVisionClient
 
@@ -301,19 +339,45 @@ class OpenAICompatClient:
         started = time.monotonic()
         response = None
         retries = []
+        last_waited_until = 0.0
         try:
-            for attempt in range(self.max_retries + 1):
+            attempt = 0
+            while True:
+                wait = 0.0
+                if self._cooldown_until > 0.0:
+                    with self._cooldown_lock:
+                        if self._cooldown_until > 0.0:
+                            now = time.perf_counter()
+                            if now >= self._cooldown_until:
+                                self._cooldown_until = 0.0
+                            else:
+                                anchor = max(now, last_waited_until)
+                                if self._cooldown_until > anchor:
+                                    wait = self._cooldown_until - anchor
+                                    last_waited_until = self._cooldown_until
+                if wait > 0:
+                    time.sleep(wait)
                 try:
                     response = self._send(body)
                     break
                 except CloudTransportError as exc:
-                    if attempt >= self.max_retries or not exc.transient:
+                    is_rate_limit = exc.kind == "http_error" and exc.status == 429
+                    limit = (self.max_retries + RATE_LIMIT_EXTRA_RETRIES
+                             if is_rate_limit and self.max_retries > 0 else self.max_retries)
+                    if attempt >= limit or not exc.transient:
                         raise
                     retry = dict(kind=exc.kind, status=exc.status)
                     if before_retry is not None and not before_retry(retry):
                         raise
                     retries.append(retry)
-                    time.sleep(RETRY_DELAY_SECONDS * 2**attempt)
+                    delay = _retry_delay(exc, attempt)
+                    if is_rate_limit:
+                        target = time.perf_counter() + delay
+                        with self._cooldown_lock:
+                            self._cooldown_until = max(self._cooldown_until, target)
+                        last_waited_until = max(last_waited_until, target)
+                    attempt += 1
+                    time.sleep(delay)
             choices = response.get("choices") if isinstance(response, dict) else None
             if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
                 raise ValueError("cloud response has no valid choices")
