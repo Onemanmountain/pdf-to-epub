@@ -7,6 +7,8 @@ Output budgets reserve ceilings, including failed/ambiguous requests; input
 budgets constrain estimates, not a claim about provider image token accounting.
 """
 import base64
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import copy
 import hashlib
 import json
@@ -15,6 +17,7 @@ import os
 from pathlib import Path
 import random
 import re
+from threading import Lock
 import time
 import unicodedata
 
@@ -166,6 +169,7 @@ def plan_tasks(document, prepared, sample_pages=3, seed=0, include_low=False, *,
 def _image_regions(blocks, task):
     """Source rectangles plus nearby context, always in original page coordinates."""
     by_id = {b["source_id"]: b for b in blocks}
+    visual = task.get('visual_candidates', {})
     regions = []
     for page in task["pages"]:
         targets = [by_id[s] for s in task["source_ids"] if s in by_id and by_id[s]["page"] == page]
@@ -173,6 +177,17 @@ def _image_regions(blocks, task):
         valid = (boxes and all(isinstance(b, (list, tuple)) and len(b) == 4
                   and all(type(v) in (int, float) and math.isfinite(v) for v in b)
                   and 0 <= b[0] < b[2] <= 1 and 0 <= b[1] < b[3] <= 1 for b in boxes))
+        if 'requested_page' not in task.get('kinds', []) and (
+                task.get('kind') == 'visual_furniture' or visual.get('kind') == 'furniture'):
+            crop = [0., 0., 1., 1.]
+            if valid:
+                top, bottom = min(b[1] for b in boxes), max(b[3] for b in boxes)
+                if bottom <= .45:
+                    crop[3] = round(min(.35, max(.24, bottom + .10)), 4)
+                elif top >= .55:
+                    crop[1] = round(max(.65, min(.76, top - .10)), 4)
+            regions.append(dict(page=page, crop_box=crop))
+            continue
         if task.get("sample") or 'requested_page' in task.get('kinds', []) or not task["source_ids"] or not valid:
             crop = [0.0, 0.0, 1.0, 1.0]
         else:
@@ -190,13 +205,14 @@ def _image_regions(blocks, task):
     if candidates:
         if task['visual_candidates']['kind'] == 'facsimile':
             return [dict(page=task['page'], crop_box=list(c['bbox'])) for c in candidates]
-        if task['visual_candidates']['kind']=='furniture':
-            return [dict(page=task['page'],crop_box=[0.,0.,1.,1.])]
+        if visual['kind'] == 'furniture':
+            return regions
         focused=[]
         for candidate in candidates:
             b=candidate['bbox']
-            focused.append(dict(page=task['page'],crop_box=[max(0.,b[0]-.012),max(0.,b[1]-.006),
-                                                           min(1.,b[2]+.012),min(1.,b[3]+.006)]))
+            crop = candidate.get('crop_box') or [max(0.,b[0]-.012),max(0.,b[1]-.006),
+                                                 min(1.,b[2]+.012),min(1.,b[3]+.006)]
+            focused.append(dict(page=task['page'],crop_box=list(crop)))
         return focused
     return regions
 
@@ -506,7 +522,7 @@ def run_review(document, prepared, outdir, *, callback=None, model="offline", ma
                max_output_tokens=0, max_input_tokens=None, per_call_output_tokens=2048,
                sample_pages=3, seed=0, manual_decisions=None, image_loader=None, task_ids=None,
                review_pages=(), review_boundaries=(), protocol=None, preserve_attempt_receipts=False, local_queue=False,
-               defer_contents=False):
+               defer_contents=False, max_workers=1):
     """Review bounded units. Completed or uncertain paid units replay without calls.
 
     Manual input is ``{task_id: {reviewer, evidence, response}}``; it is visibly
@@ -517,6 +533,10 @@ def run_review(document, prepared, outdir, *, callback=None, model="offline", ma
     later selection cannot silently remove an earlier requested unit.
     Low-priority tasks need explicit task selection or manual evidence; their
     presence in the full plan alone never enables automatic external calls.
+    With max_workers > 1 the callback must be thread-safe. Only requests on
+    disjoint physical pages can overlap; validation and commits stay on the
+    caller thread in plan order. The optional transport retry hook has one
+    retry per unit; parallel batches leave budget headroom for all such retries.
     """
     for name, value in (("max_calls", max_calls), ("max_output_tokens", max_output_tokens),
                         ("per_call_output_tokens", per_call_output_tokens)):
@@ -524,6 +544,8 @@ def run_review(document, prepared, outdir, *, callback=None, model="offline", ma
             raise ValueError(name + " must be an explicit nonnegative integer")
     if max_input_tokens is not None and (type(max_input_tokens) is not int or max_input_tokens < 0):
         raise ValueError("max_input_tokens must be a nonnegative estimate ceiling")
+    if type(max_workers) is not int or max_workers < 1:
+        raise ValueError("max_workers must be a positive integer")
     if callback is not None and (not isinstance(model, str) or not model.strip() or model == "offline"):
         raise ValueError("a supplied callback requires an explicit model identity")
     if task_ids is not None and (not isinstance(task_ids, (list, tuple, set, frozenset))
@@ -539,7 +561,35 @@ def run_review(document, prepared, outdir, *, callback=None, model="offline", ma
                     manual_decisions=manual_decisions or {}, image_loader=image_loader or render_images,
                     task_ids=task_ids, review_pages=review_pages, review_boundaries=review_boundaries,
                     protocol=protocol, preserve_attempt_receipts=preserve_attempt_receipts,
-                    local_queue=local_queue, defer_contents=defer_contents)
+                    local_queue=local_queue, defer_contents=defer_contents, max_workers=max_workers)
+
+
+def _invoke_review(callback, retry_call, attempt, path, before_retry):
+    """Run transport and persist the raw receipt before ordered validation."""
+    request = attempt['request']
+    args = request['prompt'], request['images']
+    kwargs = dict(max_output_tokens=request['max_output_tokens'])
+    started = time.monotonic()
+    try:
+        if retry_call is None:
+            value = callback(*args, **kwargs)
+        else:
+            value = retry_call(callback, *args, **kwargs, before_retry=before_retry)
+        raw, usage, original = _unpack(value)
+        attempt.update(status='response_received', raw=raw, response=original, usage=usage)
+        if isinstance(value, dict) and 'request' in value:
+            attempt['provider_request'] = value['request']
+    except BaseException as exc:
+        original = getattr(exc, 'review_response', None)
+        attempt.update(status='failed' if isinstance(exc, Exception) else 'interrupted',
+                       error=f'{type(exc).__name__}: {exc}', response=original,
+                       usage=getattr(exc, 'review_usage', None) or (original.get('usage') if isinstance(original, dict) else None))
+        if (provider_request := getattr(exc, 'review_request', None)) is not None:
+            attempt['provider_request'] = provider_request
+        raise
+    finally:
+        attempt['duration_seconds'] = time.monotonic() - started
+        _save(path, attempt)
 
 
 def _run(document, prepared, folder, **options):
@@ -581,19 +631,47 @@ def _run(document, prepared, folder, **options):
     decisions, operations, expansions = [], [], []
     pending = []
     cache_hits = 0
-    initial_calls = _stats(attempts, 0)["calls"]
+    reserved = _stats(attempts, 0)
+    initial_calls = reserved['calls']
+    budget_lock = Lock()
+    cap = options['per_call_output_tokens']
+    callback = options['callback']
+    retry_call = getattr(type(callback), 'review_with_retry_budget', None)
+    workers = options['max_workers'] if callback is not None and not preserve_attempts else 1
     backend_unavailable = False
-    for task in tasks:
+    consecutive_failures = 0
+    backend_limit = ('backend_unavailable',
+                     'An earlier transport/model-server failure stopped new requests in this invocation; no fallback or retry.')
+
+    def budget_status(estimate=0, count=1):
+        if (reserved['calls'] + count > options['max_calls'] or
+                reserved['reserved_output_tokens'] + cap * count > options['max_output_tokens']):
+            return 'budget_exhausted', 'Call/output reservation limit reached.'
+        if (options['max_input_tokens'] is not None and
+                reserved['estimated_input_tokens'] + estimate > options['max_input_tokens']):
+            return 'input_estimate_budget_exhausted', 'Estimated input limit reached.'
+        return None
+
+    def charge(estimate):
+        reserved['calls'] += 1
+        reserved['reserved_output_tokens'] += cap
+        reserved['estimated_input_tokens'] += estimate
+
+    def process_task(task, notes):
+        # Yield a new request (if needed), then stop before validation. The
+        # caller advances every unit in plan order after transport completes.
+        nonlocal cache_hits
+        pending = notes
         if task['kind'] == 'ocr_phrase_loop':
             pending.append(dict(task_id=task['task_id'], source_ids=task['source_ids'],
                                 status='local_review_required',
                                 reason='No verified crop was prepared for this OCR loop. Preserve the source and keep this finding open.'))
-            continue
+            return
         if (task.get('visual_candidates', {}).get('kind') == 'facsimile' and
                 (not options.get('local_queue') or protocol is None or task['task_id'] in options['manual_decisions'])):
             pending.append(dict(task_id=task['task_id'], source_ids=task['source_ids'], status='local_review_required',
                                 reason='An extreme OCR loop requires a local visual classification of this original region.'))
-            continue
+            return
         context = [b for b in blocks if b["page"] in task["pages"]]
         prompt = protocol.prompt(task, blocks) if protocol is not None else _prompt(task, blocks)
         manual = options["manual_decisions"].get(task["task_id"])
@@ -603,6 +681,7 @@ def _run(document, prepared, folder, **options):
                          manual=manual))
         unit_path = folder / "units" / (key + ".json")
         origin, response, attempt = "model", None, None
+        fresh = False
         try:
             if unit_path.exists():
                 unit = json.loads(unit_path.read_text(encoding="utf-8"))
@@ -626,7 +705,7 @@ def _run(document, prepared, folder, **options):
                 else:
                     pending.append(dict(task_id=task["task_id"], source_ids=task["source_ids"], status="outside_selected_scope",
                                         reason="This uncached unit was not selected for a new model/manual review."))
-                    continue
+                    return
             elif manual is not None:
                 if (not isinstance(manual, dict) or set(manual) != {"reviewer", "evidence", "response"}
                         or not all(isinstance(manual[k], str) and manual[k].strip() for k in ("reviewer", "evidence"))):
@@ -642,89 +721,51 @@ def _run(document, prepared, folder, **options):
                     else:
                         pending.append(dict(task_id=task["task_id"], source_ids=task["source_ids"], status="previous_failure_or_interruption",
                                             reason="Existing paid/ambiguous attempt is retained; no automatic retry."))
-                        continue
+                        return
                 elif options.get("defer_contents") and task["kinds"] == ["contents_like_page"] and task["task_id"] not in requested_ids:
                     pending.append(dict(task_id=task["task_id"], source_ids=task["source_ids"], status="awaiting_final_layout"))
-                    continue
+                    return
                 elif (options.get("local_queue") and task["kinds"] == ["uncertain_furniture"] and task["source_ids"]
                       and all(any(op.get("source_id") == sid and op.get("field") == "omitted" and op.get("new") is True
                                   for op in operations) for sid in task["source_ids"])):
                     pending.append(dict(task_id=task["task_id"], source_ids=task["source_ids"], status="already_omitted"))
-                    continue
+                    return
                 elif not options.get("local_queue") and task.get("severity") == "low" and options["task_ids"] is None and task['task_id'] not in requested_ids:
                     pending.append(dict(task_id=task["task_id"], issue_ids=task["issue_ids"], source_ids=task["source_ids"],
                                         status="low_priority_unreviewed",
                                         reason="Low-priority issue needs explicit task selection or manual evidence; no automatic request."))
-                    continue
+                    return
                 elif options["callback"] is None:
                     pending.append(dict(task_id=task["task_id"], source_ids=task["source_ids"], status="offline_unreviewed",
                                         reason="Offline mode: this unit has not received visual review."))
-                    continue
+                    return
                 elif backend_unavailable:
-                    pending.append(dict(task_id=task['task_id'],source_ids=task['source_ids'],status='backend_unavailable',
-                                        reason='An earlier transport/model-server failure stopped new requests in this invocation; no fallback or retry.'))
-                    continue
+                    pending.append(dict(task_id=task['task_id'], source_ids=task['source_ids'],
+                                        status=backend_limit[0], reason=backend_limit[1]))
+                    return
                 else:
-                    totals = _stats(attempts, cache_hits)
-                    cap = options["per_call_output_tokens"]
-                    if totals["calls"] >= options["max_calls"] or totals["reserved_output_tokens"] + cap > options["max_output_tokens"]:
-                        pending.append(dict(task_id=task["task_id"], source_ids=task["source_ids"], status="budget_exhausted", reason="Call/output reservation limit reached."))
-                        continue
+                    if limit := budget_status():
+                        pending.append(dict(task_id=task['task_id'], source_ids=task['source_ids'], status=limit[0], reason=limit[1]))
+                        return
                     images = options["image_loader"](document, task)
                     if not images or {i["page"] for i in images} != set(task["pages"]):
                         raise ValueError("original images must cover every target physical page")
                     for image in images:
                         base64.b64decode(image["base64_png"], validate=True)
                     estimate = _estimate(prompt, images)
-                    if options["max_input_tokens"] is not None and totals["estimated_input_tokens"] + estimate > options["max_input_tokens"]:
-                        pending.append(dict(task_id=task["task_id"], source_ids=task["source_ids"], status="input_estimate_budget_exhausted", reason="Estimated input limit reached."))
-                        continue
-                    number = len(attempts) + 1
-                    attempt = dict(number=number, task_id=task["task_id"], cache_key=key, status="started",
-                                   model=options["model"], max_output_tokens=cap, estimated_input_tokens=estimate,
-                                   request=dict(prompt=prompt, images=images, max_output_tokens=cap),
-                                   usage=None, duration_seconds=None, started_at=time.time())
-                    if protocol is not None:
-                        attempt["request_sha256"] = _hash(attempt["request"])
-                    path = folder / "attempts" / f"{number:06d}.json"
-                    _save(path, attempt)  # Reserve BEFORE invoking the physical request.
-                    attempts.append(attempt)
-                    started = time.monotonic()
-                    def before_retry(failure):
-                        consumed = _stats(attempts, cache_hits)
-                        if (consumed["calls"] >= options["max_calls"]
-                                or consumed["reserved_output_tokens"] + cap > options["max_output_tokens"]
-                                or options["max_input_tokens"] is not None
-                                and consumed["estimated_input_tokens"] + estimate > options["max_input_tokens"]):
-                            return False
-                        attempt.setdefault("transport_retries", []).append(failure)
-                        _save(path, attempt)  # Reserve the second physical attempt before sending.
-                        return True
-                    try:
-                        retry_call = getattr(type(options["callback"]), "review_with_retry_budget", None)
-                        if retry_call is None:
-                            value = options["callback"](prompt, images, max_output_tokens=cap)
-                        else:
-                            value = retry_call(options["callback"], prompt, images, max_output_tokens=cap,
-                                               before_retry=before_retry)
-                        raw, usage, original = _unpack(value)
-                        attempt.update(status="response_received", raw=raw, response=original, usage=usage)
-                        if isinstance(value, dict) and "request" in value:
-                            attempt["provider_request"] = value["request"]
-                    except BaseException as exc:
-                        if getattr(exc,'review_backend_unavailable',False):
-                            backend_unavailable = True
-                        original = getattr(exc, "review_response", None)
-                        attempt.update(status="interrupted" if not isinstance(exc, Exception) else "failed",
-                                       error=f"{type(exc).__name__}: {exc}", response=original,
-                                       usage=getattr(exc, "review_usage", None) or (original.get("usage") if isinstance(original, dict) else None))
-                        if getattr(exc, "review_request", None) is not None:
-                            attempt["provider_request"] = exc.review_request
-                        raise
-                    finally:
-                        attempt["duration_seconds"] = time.monotonic() - started
-                        _save(path, attempt)
-                    response = raw
+                    request = dict(task_id=task['task_id'], cache_key=key, estimated_input_tokens=estimate,
+                                   request=dict(prompt=prompt, images=images, max_output_tokens=cap))
+                    fresh = True
+                    attempt, error, limit = yield request
+                    if limit:
+                        pending.append(dict(task_id=task['task_id'], source_ids=task['source_ids'], status=limit[0], reason=limit[1]))
+                        return
+                    if error is not None:
+                        raise error
+                    response = attempt['raw']
+            # Cache hits and manual evidence must also commit in plan order.
+            if not fresh:
+                yield None
             extensions = None
             if protocol is not None and origin == "model":
                 if attempt is None:
@@ -776,6 +817,114 @@ def _run(document, prepared, folder, **options):
                                 reason=f"{type(exc).__name__}: {exc}"))
             if protocol is not None:
                 pending[-1]["origin"] = origin
+
+    def reserve(request):
+        estimate = request['estimated_input_tokens']
+        with budget_lock:
+            if limit := budget_status(estimate):
+                return None, None, limit
+            number = len(attempts) + 1
+            attempt = dict(request, number=number, status='started', model=options['model'],
+                           usage=None, duration_seconds=None, started_at=time.time(), max_output_tokens=cap)
+            if protocol is not None:
+                attempt['request_sha256'] = _hash(attempt['request'])
+            path = folder / 'attempts' / f'{number:06d}.json'
+            _save(path, attempt)  # Reserve before transport can start.
+            attempts.append(attempt)
+            charge(estimate)
+        return attempt, path, None
+
+    def invoke(attempt, path, parallel):
+        def before_retry(failure):
+            estimate = attempt['estimated_input_tokens']
+            with budget_lock:
+                if budget_status(estimate) or (parallel and attempt.get('transport_retries')):
+                    return False
+                retries = attempt.setdefault('transport_retries', [])
+                retries.append(failure)
+                try:
+                    _save(path, attempt)
+                except BaseException:
+                    retries.pop()
+                    raise
+                charge(estimate)
+                return True
+
+        _invoke_review(callback, retry_call, attempt, path, before_retry)
+
+    def drain(batch, pool):
+        nonlocal backend_unavailable, consecutive_failures
+        # Reserve in plan order before starting workers; that fixes attempt
+        # numbers and avoids races between initial requests and retry charges.
+        ready = []
+        for step, request, notes in batch:
+            attempt = path = error = limit = None
+            if request is not None:
+                try:
+                    if backend_unavailable:
+                        limit = backend_limit
+                    else:
+                        attempt, path, limit = reserve(request)
+                except Exception as exc:
+                    error = exc
+            ready.append((step, request, notes, attempt, path, error, limit))
+        futures = [pool.submit(invoke, item[3], item[4], True) if pool is not None and item[3] is not None else None
+                   for item in ready]
+        for (step, request, notes, attempt, path, error, limit), future in zip(ready, futures):
+            if attempt is not None:
+                try:
+                    if future is None:
+                        invoke(attempt, path, False)
+                    else:
+                        future.result()
+                except BaseException as exc:
+                    error = exc
+                unavailable = getattr(error, 'review_backend_unavailable', False)
+                consecutive_failures = consecutive_failures + 1 if unavailable else 0
+                if consecutive_failures >= (2 if workers > 1 else 1):
+                    backend_unavailable = True
+            if step is not None:
+                try:
+                    if request is not None:
+                        step.send((attempt, error, limit))
+                    else:
+                        next(step)
+                except StopIteration:
+                    pass
+            pending.extend(notes)
+
+    batch, occupied = [], set()
+    request_count = request_estimate = 0
+    with (ThreadPoolExecutor(max_workers=workers) if workers > 1 else nullcontext()) as pool:
+        for task in tasks:
+            if request_count >= workers or occupied.intersection(task['pages']):
+                drain(batch, pool)
+                batch, occupied = [], set()
+                request_count = request_estimate = 0
+            notes = []
+            step = process_task(task, notes)
+            try:
+                request = next(step)
+            except StopIteration:
+                step, request = None, None
+            if request is not None:
+                estimate = request['estimated_input_tokens']
+                if retry_call is not None and request_count and budget_status(
+                        2 * (request_estimate + estimate), count=2 * (request_count + 1)):
+                    # Near a budget ceiling, let earlier units retry before
+                    # reserving a later one, as in the serial path.
+                    drain(batch, pool)
+                    batch, occupied = [], set()
+                    request_count = request_estimate = 0
+                request_count += 1
+                request_estimate += estimate
+            batch.append((step, request, notes))
+            if request_count:
+                occupied.update(task['pages'])
+            else:
+                drain(batch, pool)
+                batch = []
+        drain(batch, pool)
     stats = _stats(attempts, cache_hits)
     stats.update(new_calls=stats["calls"] - initial_calls, reviewed_units=len(decisions), pending_units=len(pending),
                  selected_units=len(selected_tasks) if options["task_ids"] is not None else

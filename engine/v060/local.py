@@ -9,6 +9,8 @@ from engine.v050.paragraphs import INDEX_ENTRY, _index_pages, inherit
 
 PASSES = ("ordinal_headings", "sparse_furniture", "printed_toc")
 ORDINAL = re.compile(r"^(其|第)[一二三四五六七八九十]{1,3}$")
+BARE_ZH = re.compile(r"[一二三四五六七八九十]{1,2}")
+BARE_NUM = re.compile(r"[1-9]\d?", re.ASCII)
 TOC_ROW = re.compile(r"^(.{2,100}?)\s+[.．…·⋯\s]*([0-9]{1,5})\s*$")
 TERMINAL = re.compile(r'[。！？!?；;：:][”’"』」）)]?$')
 SUBSTANTIVE_ROLES = {"body", "reference", "toc", "toc_entry", "image", "heading"}
@@ -32,9 +34,30 @@ def _event(name, block, evidence, changes):
                 page=block["page"], evidence=evidence, changes=changes)
 
 
+def _ordinal_family(text):
+    if match := ORDINAL.fullmatch(_compact(text)):
+        return match[1]
+    if BARE_ZH.fullmatch(text.strip()):
+        return 'bare_zh'
+    if BARE_NUM.fullmatch(text.strip()):
+        return 'bare_num'
+    return None
+
+
+def _centered_ordinal(block, box, *, bare):
+    if box is None or _edge(block) or abs((box[0] + box[2]) / 2 - .5) > .14 or box[2] - box[0] > .30:
+        return False
+    height = round(box[3] - box[1], 6)
+    if not bare:
+        return 0 < height <= .065
+    minimum = .002 if block['text'].strip() in {'一', '二'} else .008
+    return (minimum <= height <= .065 and not block.get('join_previous') and not block.get('continues_prev')
+            and block.get('relation', {}).get('kind', 'independent') == 'independent')
+
+
 def ordinal_headings(document, baseline):
     blocks = baseline["blocks"]
-    seeds = [b for b in blocks if b["role"] == "heading" and ORDINAL.fullmatch(_compact(b["text"]))]
+    seeds = [b for b in blocks if b["role"] == "heading" and not b['omitted'] and b.get('level')]
     # A family is local to its surrounding parent chapter, never book-wide.
     def parent(block, level):
         previous = [b for b in blocks if (b["page"], b["order"]) < (block["page"], block["order"])
@@ -43,27 +66,46 @@ def ordinal_headings(document, baseline):
         return previous[-1]["source_id"] if previous else None
     families = defaultdict(list)
     for seed in seeds:
-        families[(ORDINAL.fullmatch(_compact(seed["text"]))[1], seed["level"], parent(seed, seed["level"]))].append(seed)
+        family, level = _ordinal_family(seed['text']), seed['level']
+        if family:
+            families[family, level, parent(seed, level)].append(seed)
     changes, events = {}, []
     for block in blocks:
-        match, box = ORDINAL.fullmatch(_compact(block["text"])), _box(block)
-        if block["role"] != "body" or block["omitted"] or not match or box is None:
+        if block["role"] != "body" or block["omitted"]:
             continue
-        for (family, level, chapter), peers in families.items():
-            geometries = [_box(b) for b in peers if _box(b)]
-            if (chapter is None or family != match[1] or len({b["text"].strip() for b in peers}) < 2 or len(geometries) < 2
-                    or parent(block, level) != chapter):
+        family, box = _ordinal_family(block['text']), _box(block)
+        bare = family in {'bare_zh', 'bare_num'}
+        if family is None or box is None or not _centered_ordinal(block, box, bare=bare):
+            continue
+        supported = []
+        for (peer_family, level, chapter), peers in families.items():
+            if chapter is None or peer_family != family or parent(block, level) != chapter:
                 continue
-            height = median(b[3] - b[1] for b in geometries)
-            if (0 < box[3] - box[1] <= .065 and abs((box[0] + box[2]) / 2 - .5) <= .14
-                    and .65 * height <= box[3] - box[1] <= 1.5 * height
-                    and box[2] - box[0] <= .3):
-                change = dict(role="heading", level=level)
-                changes[block["source_id"]] = change
-                events.append(_event("ordinal_headings", block,
-                    dict(peer_source_ids=[b["source_id"] for b in peers], parent_source_id=chapter,
-                         reason="two distinct parser/local sibling titles and isolated centered block of matching height"), change))
+            if bare:
+                peers = [b for b in peers if b['text'].strip() != block['text'].strip()]
+                required = 1 if block.get('origin') == 'runtime_model' else 2
+                if len({b['text'].strip() for b in peers}) < required:
+                    continue
+                reason = 'Independent centered numeral with established same-family sibling headings.'
+            else:
+                geometries = [b for peer in peers if (b := _box(peer)) is not None]
+                if len({b['text'].strip() for b in peers}) < 2 or len(geometries) < 2:
+                    continue
+                height = median(b[3] - b[1] for b in geometries)
+                if not .65 * height <= box[3] - box[1] <= 1.5 * height:
+                    continue
+                reason = 'two distinct parser/local sibling titles and isolated centered block of matching height'
+            evidence = dict(peer_source_ids=[b['source_id'] for b in peers], parent_source_id=chapter, reason=reason)
+            if bare:
+                evidence['family'] = family
+            supported.append((level, evidence))
+            if not bare:
                 break
+        if len(supported) == 1:
+            level, evidence = supported[0]
+            change = dict(role='heading', level=level)
+            changes[block['source_id']] = change
+            events.append(_event('ordinal_headings', block, evidence, change))
     return changes, events
 
 

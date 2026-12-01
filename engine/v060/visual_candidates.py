@@ -15,6 +15,7 @@ from engine.v050.paragraphs import _index_pages
 from .phrase_loops import facsimile_candidates
 
 POLICY = "raster_structure_candidates_v3"
+INK_RUN = re.compile(rb'\xff+')
 
 
 def _bands(mask, min_height=2):
@@ -53,22 +54,56 @@ def _pixel(box, width, height):
             min(width, int(box[2]*width+.999)), min(height, int(box[3]*height+.999)))
 
 
+def _ink_components(mask):
+    """8-connected ink components; the byte scan skips white pixels in C."""
+    width = mask.width
+    spans = [range(run.start(), run.end()) for run in INK_RUN.finditer(mask.tobytes())]
+    ink = {i for span in spans for i in span}
+    # Seed in scan order; a flood visits only ink, never background pixels.
+    for span in spans:
+        for seed in span:
+            if seed not in ink:
+                continue
+            ink.remove(seed)
+            y, x = divmod(seed, width)
+            x0 = x1 = x
+            y0 = y1 = y
+            area = 0
+            stack = [seed]
+            while stack:
+                i = stack.pop()
+                y, x = divmod(i, width)
+                area += 1
+                x0, y0, x1, y1 = min(x0, x), min(y0, y), max(x1, x), max(y1, y)
+                for dy in (-width, 0, width):
+                    for j in range(i + dy - (x > 0), i + dy + (x < width - 1) + 1):
+                        if j in ink:
+                            ink.remove(j)
+                            stack.append(j)
+            yield (x0, y0, x1 + 1, y1 + 1), area
+
+
 def _blank_evidence(mask):
     # Only the outer scanner border is excluded. A short line or an isolated
     # glyph can be content even when the total ink fraction is extremely low.
     core = mask.crop(_pixel([.05, .04, .95, .96], mask.width, mask.height))
     ink_ratio = core.histogram()[255] / (core.width * core.height)
-    bands = _bands(core, min_height=1)
-    # Permit at most one thin, long horizontal separator, with no other line.
+    if ink_ratio > .002:
+        return None
     rule = False
-    if bounds := core.getbbox():
-        x0, y0, x1, y1 = bounds
-        width, height = x1-x0, y1-y0
-        rule = (bands == [bounds] and width >= .3*core.width and height <= max(1, .002*core.height)
-                and .95 * width * height <= ink_ratio * core.width * core.height and ink_ratio <= .002)
-        if not rule and (ink_ratio > .0005 or bands or width >= 4 or height >= 4):
+    removed = 0
+    for (x0, y0, x1, y1), area in _ink_components(core):
+        width, height = x1 - x0, y1 - y0
+        if area < 10 and max(width, height) < 4:
+            removed += area
+        elif (not rule and width >= .3 * core.width and height <= max(1, .002 * core.height)
+              and area >= .95 * width * height):
+            rule = True
+        else:
+            # Keep even borderline shapes that cannot be identified as dust.
             return None
-    return dict(ink_ratio=ink_ratio, connected_line_bands=len(bands), decorative_rule=rule,
+    return dict(ink_ratio=ink_ratio, speck_pixels_removed=removed, significant_components=0,
+                connected_line_bands=int(rule), decorative_rule=rule,
                 content_box=[.05, .04, .95, .96])
 
 
@@ -165,6 +200,56 @@ def missing_candidates(rows, mask):
     return results
 
 
+def _overlaps(a, b):
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def _centered_gap_candidates(rows, mask):
+    if any({r.get('kind'), r.get('role')} & {'image', 'figure', 'chart'} for r in rows):
+        return []
+    visible = sorted((r for r in rows if r.get('bbox') and r.get('text', '').strip()
+                      and not r.get('omitted')), key=lambda r: r['order'])
+    width, height = mask.size
+    results = []
+    for upper, lower in zip(visible, visible[1:]):
+        y0, y1 = upper['bbox'][3], lower['bbox'][1]
+        if round(y1 - y0, 6) < .045:
+            continue
+        x, y, right, bottom = _pixel([.12, y0 + .004, .88, y1 - .004], width, height)
+        strip = mask.crop((x, y, right, bottom))
+        components = [(box, ink) for box, ink in _ink_components(strip) if ink >= 8]
+        # Group neighboring strokes transitively (including side-by-side
+        # components). Use the original component boxes, not expanded unions.
+        groups, finished = [], []
+        for box, ink in components:
+            near, other = [], []
+            for group in groups:
+                if all(box[1] - b[3] > .02 * height for b, _ in group):
+                    finished.append(group)
+                elif any(box[1] - b[3] <= .02 * height and max(b[0] - box[2], box[0] - b[2]) <= .012 * width
+                         for b, _ in group):
+                    near.append(group)
+                else:
+                    other.append(group)
+            other.append([(box, ink)] + [item for group in near for item in group])
+            groups = other
+        for group in finished + groups:
+            x0, a = (min(b[i] for b, _ in group) for i in (0, 1))
+            x1, b = (max(box[i] for box, _ in group) for i in (2, 3))
+            ink = sum(n for _, n in group)
+            bbox = _norm((x + x0, y + a, x + x1, y + b), width, height)
+            l, t, r, u = bbox
+            if (ink < 25 or not .38 <= (l + r) / 2 <= .62
+                    or not .012 <= round(r - l, 6) <= .22 or not .002 <= round(u - t, 6) <= .045
+                    or any(row.get('bbox') and _overlaps(bbox, row['bbox']) for row in rows)):
+                continue
+            results.append(dict(bbox=bbox, after=upper['source_id'], before=lower['source_id'],
+                                centered_section_gap=True, cue=dict(ink_pixels=ink, components=len(group)),
+                                crop_box=[round(max(.12, l - .04), 6), round(max(0., y0 - .012), 6),
+                                          round(min(.88, r + .04), 6), round(min(1., y1 + .012), 6)]))
+    return sorted(results, key=lambda c: (c['bbox'][1], c['bbox'][0]))
+
+
 def header_separator(block, rows, mask, established_headers):
     """A rule below a marginal label, matching a nearby established header band.
 
@@ -251,11 +336,14 @@ def detect(document, prepared):
             # paragraph. Preserve the existing index classifier's boundary.
             paragraphs=[] if page in index_pages else [c for b in rows for c in paragraph_candidates(b,mask)]
             missing=missing_candidates(rows,mask)
+            centered = _centered_gap_candidates(rows, mask)
+            # Prefer the joined stroke box over overlapping projection bands.
+            missing = [c for c in missing if not any(_overlaps(c['bbox'], d['bbox']) for d in centered)] + centered
             by_id={b['source_id']:b for b in rows}
             if page in index_pages:
                 for c in missing:
                     left=by_id.get(c['after'])
-                    if (left and re.search(r'\d\s*[,，、—–-]\s*$',left['text'])
+                    if (not c.get('centered_section_gap') and left and re.search(r'\d\s*[,，、—–-]\s*$',left['text'])
                             and c['bbox'][0] > left['bbox'][0]+.01):
                         c['numeric_index_continuation']=True
 
