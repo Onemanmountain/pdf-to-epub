@@ -348,7 +348,8 @@ class CloudConfigTests(unittest.TestCase):
         self.assertEqual(got, dict(options, model="override", provider="openai_compat", global_toc=False,
                                    base_url="https://example.invalid/v1", max_workers=3,
                                    text_screen=dict(enabled=False, provider="openai_compat", model="override",
-                                       reasoning_effort="none", max_candidates=30, chunk_chars=3000, max_workers=3)))
+                                       reasoning_effort="none", max_candidates=200, min_confidence="high",
+                                       chunk_chars=3000, max_workers=3)))
         self.assertFalse(resolve_review(self.path, review="offline")["global_toc"])
         self.write_config("offline", global_toc=True)
         self.assertTrue(resolve_review(self.path)["global_toc"])

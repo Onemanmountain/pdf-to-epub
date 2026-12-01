@@ -279,7 +279,7 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
     use_screen = bool(text_screen and screen_callback is not None and screen_vision_callback is not None
                       and not resume_implementation_update)
     screen_config = {key: (screen_config or {}).get(key, default) for key, default in dict(
-        max_workers=max_workers, max_candidates=30, chunk_chars=3000, image_max_edge=1200).items()} | {
+        max_workers=max_workers, max_candidates=200, min_confidence='high', chunk_chars=3000, image_max_edge=1200).items()} | {
         key: screen_config[key] for key in ('provider', 'model', 'reasoning_effort', 'base_url', 'endpoint',
                                            'hermes_root', 'hermes_python', 'timeout', 'num_ctx', 'keep_alive')
         if screen_config and key in screen_config}
@@ -558,7 +558,7 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
             if use_screen:
                 stage = time.monotonic()
                 screen = screen_book_text(document, prepared, screen_callback, **{key: screen_config[key] for key in (
-                    'max_workers', 'max_candidates', 'chunk_chars')})
+                    'max_workers', 'max_candidates', 'min_confidence', 'chunk_chars')})
                 screen_ledger['text_screen'] = (screen['report'], screen_config.get('provider'))
                 screen_path = artifacts / 'text-screen.json'
                 screen_artifact = dict(screen=screen)

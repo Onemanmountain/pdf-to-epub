@@ -24,13 +24,16 @@ class Phase2IntegrationTests(unittest.TestCase):
             save_json(config, dict(provider='nous', external=dict(enabled=True, model='vision',
                 text_model='toc', max_calls=3, output_token_budget=1024, per_call_output_tokens=256)))
             argv = ['--input', str(root/'input'), '--review-config', str(config), '--text-screen',
-                    '--screen-model', 'lead', '--max-workers', '4']
+                    '--screen-model', 'lead', '--screen-max-candidates', '0',
+                    '--screen-min-confidence', 'medium', '--max-workers', '4']
             with patch('engine.v060.__main__.OpenAICompatClient') as create, \
                     patch('engine.v060.__main__.run', side_effect=RuntimeError('conversion failed')) as run:
                 with self.assertRaisesRegex(RuntimeError, 'conversion failed'):
                     main(argv)
                 args = run.call_args.kwargs
                 self.assertEqual(args['max_workers'], 4)
+                self.assertIsNone(args['screen_config']['max_candidates'])
+                self.assertEqual(args['screen_config']['min_confidence'], 'medium')
                 self.assertEqual(create.call_args.kwargs['max_workers'], 4)
                 create.assert_called_once()
                 client = create.return_value

@@ -150,6 +150,63 @@ class ScreeningTests(unittest.TestCase):
         self.assertEqual(result['report']['usage']['total_tokens'], 26)
         self.assertEqual(result['report']['raw_findings_count'], 6)
 
+    def test_min_confidence_same_chapter_dedup_and_stratified_cap(self):
+        blocks = [
+            block('h1', '章一', page=0, role='heading'),
+            block('p0', '首先说秘座第一句。', page=0, order=1),
+            block('p1', '其次说秘座！第二句，以及普通疑词甲。', page=1, order=1),
+            block('p2', '再提秘座，第三句。', page=2, order=1),
+            block('p3', '不同称谓张叁和另一处张山。', page=3, order=1),
+            block('h2', '章二', page=4, role='heading'),
+            block('p4', '第二章也说秘座，应该重新保留。', page=4, order=1),
+            block('p5', '第五页末尾错词乙。', page=5, order=1),
+            block('p6', '第六页末尾错词丙。', page=6, order=1),
+        ]
+        prepared = dict(blocks=blocks)
+        answers_by_text = {
+            '首先说秘座第一句。': [dict(quote='秘座第一', category='typo', confidence='high', reason='称谓“秘座”疑为“秘书”')],
+            '其次说秘座！第二句，以及普通疑词甲。': [
+                dict(quote='秘座！第二', category='typo', confidence='high', reason='“秘座”疑为“秘书”'),
+                dict(quote='普通疑词甲', category='typo', confidence='medium', reason='“疑词”存疑'),
+            ],
+            '再提秘座，第三句。': [dict(quote='再提秘座，', category='typo', confidence='high', reason='“秘座”疑为“秘书”')],
+            '不同称谓张叁和另一处张山。': [
+                dict(quote='张叁', category='name_inconsistency', confidence='high', reason='同章作“张三”'),
+                dict(quote='张山', category='name_inconsistency', confidence='high', reason='同章作“张三”'),
+            ],
+            '第二章也说秘座，应该重新保留。': [dict(quote='说秘座，应该', category='typo', confidence='high', reason='“秘座”疑为“秘书”')],
+            '第五页末尾错词乙。': [dict(quote='错词乙', category='typo', confidence='high', reason='“错词乙”误识')],
+            '第六页末尾错词丙。': [dict(quote='错词丙', category='typo', confidence='high', reason='“错词丙”误识')],
+        }
+
+        def scan(prompt, *, max_output_tokens):
+            rows = json.loads(prompt.split('\nDATA=')[1])['blocks']
+            items = []
+            for r in rows:
+                for it in answers_by_text.get(r['text'], ()):
+                    items.append(dict(id=r['id'], **it))
+            return dict(parsed=dict(findings=items), model='mock', usage=dict(input_tokens=5, output_tokens=2))
+
+        high_only = screen_book_text({}, prepared, scan, max_workers=2)
+        self.assertEqual([f['quote'] for f in high_only['findings']],
+                         ['秘座第一', '张叁', '张山', '说秘座，应该', '错词乙', '错词丙'])
+        self.assertEqual(high_only['report']['high_candidate_count'], 8)
+        self.assertEqual(high_only['report']['medium_candidate_count'], 1)
+        self.assertEqual(high_only['report']['deduplicated_count'], 2)
+        self.assertEqual(high_only['report']['truncated_count'], 0)
+
+        with_medium = screen_book_text({}, prepared, scan, max_workers=2, min_confidence='medium', max_candidates=0)
+        self.assertIn('普通疑词甲', [f['quote'] for f in with_medium['findings']])
+        self.assertIsNone(with_medium['report']['max_candidates'])
+
+        capped = screen_book_text({}, prepared, scan, max_workers=2, max_candidates=2)
+        self.assertEqual([f['quote'] for f in capped['findings']], ['秘座第一', '错词丙'])
+        self.assertEqual(capped['report']['truncated_count'], 4)
+        with self.assertRaises(ValueError):
+            screen_book_text({}, prepared, scan, max_candidates=-1)
+        with self.assertRaises(ValueError):
+            screen_book_text({}, prepared, scan, min_confidence='low')
+
     def test_original_png_and_visual_gate(self):
         text = '上文错甲再张乙与[^脚注]及下文'
         source = block('s', text)
@@ -195,4 +252,15 @@ class ConfigTests(unittest.TestCase):
                 resolve(text_screen=dict(enabled=True, provider='nous'))
             got = resolve(external=dict(enabled=True), text_screen=dict(enabled=True, provider='nous'))
             self.assertEqual(got['text_screen']['model'], 'openai/gpt-6-luna')
+            self.assertEqual(got['text_screen']['max_candidates'], 200)
+            self.assertEqual(got['text_screen']['min_confidence'], 'high')
+            unlimited = resolve(external=dict(enabled=True),
+                                text_screen=dict(enabled=True, provider='nous', max_candidates=None, min_confidence='medium'))
+            self.assertIsNone(unlimited['text_screen']['max_candidates'])
+            self.assertEqual(unlimited['text_screen']['min_confidence'], 'medium')
+            zero_override = resolve_review(path, screen_max_candidates=0)
+            self.assertIsNone(zero_override['text_screen']['max_candidates'])
+            for bad in (dict(max_candidates=-1), dict(max_candidates=1001), dict(max_candidates=True), dict(min_confidence='low')):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    resolve(external=dict(enabled=True), text_screen=dict(enabled=True, provider='nous', **bad))
             self.assertFalse(resolve_review(path, review='offline')['text_screen']['enabled'])

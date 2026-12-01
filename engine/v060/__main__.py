@@ -68,6 +68,10 @@ def main(argv=None):
     screen.add_argument("--no-text-screen", dest="text_screen", action="store_false")
     parser.add_argument("--screen-provider", choices=("nous", "openai_compat", "ollama"))
     parser.add_argument("--screen-model")
+    parser.add_argument("--screen-max-candidates", type=int,
+                        help="Maximum text-screen candidates visually verified; 0 means unlimited (default 200)")
+    parser.add_argument("--screen-min-confidence", choices=("high", "medium"),
+                        help="Minimum text-screen confidence verified visually (default high)")
     parser.add_argument("--max-workers", type=int)
     parser.add_argument("--model")
     parser.add_argument("--max-calls", type=int)
@@ -103,7 +107,9 @@ def main(argv=None):
             per_call_output_tokens=args.per_call_output_tokens,
             hermes_root=args.hermes_root, hermes_python=args.hermes_python,
             text_screen=False if args.resume_implementation_update else args.text_screen,
-            screen_provider=args.screen_provider, screen_model=args.screen_model)
+            screen_provider=args.screen_provider, screen_model=args.screen_model,
+            screen_max_candidates=args.screen_max_candidates,
+            screen_min_confidence=args.screen_min_confidence)
     except ValueError as exc:
         parser.error(str(exc))
     if args.sample_pages < 0:
