@@ -44,6 +44,23 @@ class Phase2IntegrationTests(unittest.TestCase):
                 self.assertIs(args['toc_callback'], client.chat_text)
                 client.close.assert_called_once()
 
+    def test_mixed_text_model_uses_low_reasoning_for_toc_when_visual_effort_is_none(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = root / 'review.json'
+            save_json(config, dict(provider='nous', external=dict(
+                enabled=True, model='openai/gpt-6-luna', text_model='openai/gpt-6.2-sol',
+                reasoning_effort='none', max_calls=3, output_token_budget=1024, per_call_output_tokens=256)))
+            with patch('engine.v060.__main__.OpenAICompatClient') as create, \
+                    patch('engine.v060.__main__.run', return_value={'status': 'complete'}) as run, \
+                    patch('builtins.print'):
+                main(['--input', str(root / 'input'), '--review-config', str(config)])
+                client = create.return_value
+                args = run.call_args.kwargs
+                args['toc_callback']('toc prompt', max_output_tokens=64)
+                client.chat_text.assert_called_once_with('toc prompt', max_output_tokens=64, reasoning_effort='low')
+                client.close.assert_called_once()
+
     def test_distinct_backend_and_credential_redaction_and_opt_out(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

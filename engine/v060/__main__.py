@@ -183,7 +183,9 @@ def _execute(args, settings, max_workers, parser, stack):
         image_loader = partial(render_local_images, max_edge=settings["image_max_edge"])
         global_toc = settings["global_toc"] and not args.no_global_toc and not args.resume_implementation_update
         if global_toc:
-            toc_callback = client.chat_text
+            toc_callback = (partial(client.chat_text, reasoning_effort="low")
+                            if settings["reasoning_effort"] == "none" and settings["text_model"] != settings["model"]
+                            else client.chat_text)
     screen_cfg = settings["text_screen"]
     screen_callback = screen_vision_callback = screen_config = None
     if screen_cfg["enabled"] and not args.resume_implementation_update:
