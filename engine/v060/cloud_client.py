@@ -2,16 +2,20 @@
 from __future__ import annotations
 
 import base64
-from http.client import HTTPException
+from contextlib import contextmanager
+import http.client
 import io
 import json
 import math
 import os
+import queue
+import threading
 import time
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 import urllib.request
+from urllib.response import addinfourl
 
 
 DEFAULT_MODEL = "openai/gpt-6.2-sol"
@@ -34,9 +38,75 @@ class CloudTransportError(RuntimeError):
             self.kind == "http_error" and self.status in {429, 502, 503, 504})
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
+class _DirectHTTP(urllib.request.HTTPRedirectHandler):
+    """urllib request/response interface backed by an exclusive HTTP/1.1 pool."""
+
+    handler_order = 490  # Handle both schemes before the standard HTTP handlers.
+
+    def __init__(self, base_url, max_workers):
+        self.url = urlsplit(base_url)
+        self._slots = queue.LifoQueue(maxsize=max_workers)
+        for _ in range(max_workers):
+            self._slots.put_nowait(None)
+        self._ready = threading.Condition()
+        self._closed = False
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+    @contextmanager
+    def _connection(self, timeout):
+        with self._ready:
+            self._ready.wait_for(lambda: self._closed or not self._slots.empty())
+            if self._closed:
+                raise CloudTransportError("client_closed")
+            conn = self._slots.get_nowait()
+        healthy = False
+        try:
+            if conn is None:
+                factory = http.client.HTTPSConnection if self.url.scheme == "https" else http.client.HTTPConnection
+                host = self.url.hostname
+                assert host is not None  # Validated by the caller before building the opener.
+                conn = factory(host, self.url.port, timeout=timeout)
+            yield conn
+            healthy = True
+        finally:
+            with self._ready:
+                if conn is not None and (self._closed or not healthy):
+                    conn.close()
+                if not self._closed:
+                    self._slots.put_nowait(conn if healthy else None)
+                    self._ready.notify()
+
+    def http_open(self, request):
+        # The opener belongs to one origin and must never forward credentials.
+        if urlsplit(request.full_url).netloc != self.url.netloc or request.type != self.url.scheme:
+            raise ValueError("unexpected inference destination")
+        with self._connection(request.timeout) as conn:
+            conn.request(request.get_method(), request.selector, body=request.data,
+                         headers=dict(request.header_items()))
+            with conn.getresponse() as response:
+                status, headers = response.status, response.headers
+                if not 200 <= status < 300:
+                    # Discard error bodies; a broken error body must not turn
+                    # an authorization failure or redirect into a retry.
+                    conn.close()
+                    raise HTTPError(request.full_url, status, 'inference HTTP error', headers, None)
+                body = response.read()
+        result = addinfourl(io.BytesIO(body), headers, request.full_url, status)
+        result.msg = 'OK'
+        return result
+
+    https_open = http_open
+
+    def close(self):
+        with self._ready:
+            self._closed = True
+            while not self._slots.empty():
+                conn = self._slots.get_nowait()
+                if conn is not None:
+                    conn.close()
+            self._ready.notify_all()
 
 
 def _base_url(value):
@@ -64,6 +134,31 @@ def _model(value):
     if not isinstance(value, str) or not value.strip():
         raise ValueError("model must be a nonempty string")
     return value.strip()
+
+
+def _api_key_is_valid(value):
+    return isinstance(value, str) and bool(value) and all(33 <= ord(c) <= 126 for c in value)
+
+
+def _http_json(opener, url, body, timeout, *, key=None):
+    headers = {"Content-Type": "application/json"}
+    if key is not None:
+        headers["Authorization"] = "Bearer " + key
+    request = urllib.request.Request(url, method="POST", headers=headers,
+                                     data=json.dumps(body, ensure_ascii=False).encode("utf-8"))
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            return _strict_json(response.read())
+    except HTTPError as exc:
+        with exc:
+            retry_after = exc.headers.get("Retry-After") if exc.headers else None
+            raise CloudTransportError("http_error", status=exc.code, retry_after=retry_after) from None
+    except (http.client.InvalidURL, http.client.LineTooLong, ValueError, RecursionError):
+        raise CloudTransportError("invalid_response_json") from None
+    except (URLError, OSError, http.client.HTTPException) as exc:
+        cause = exc.reason if isinstance(exc, URLError) else exc
+        kind = "timeout" if isinstance(cause, TimeoutError) else "connection_error"
+        raise CloudTransportError(kind) from None
 
 
 def _usage(response):
@@ -98,11 +193,11 @@ def _strict_json(raw):
     return json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_constant)
 
 
-def _receipt(exc, request, response, started, retries=()):
+def _receipt(exc, request, response, started, retries=(), *, usage=None):
     # v050.run_review consumes these attributes even for a rejected completion.
     exc.review_request = request
     exc.review_response = response
-    exc.review_usage = _usage(response)
+    exc.review_usage = _usage(response) if usage is None else usage
     exc.review_elapsed_seconds = time.monotonic() - started
     exc.review_inference_started = True
     exc.review_transport_retries = list(retries)
@@ -110,45 +205,71 @@ def _receipt(exc, request, response, started, retries=()):
 
 
 class OpenAICompatClient:
-    """Retry an explicitly transient failure at most once, never a redirect."""
+    """Bounded, concurrent chat with reusable connections and transient retries."""
 
     def __init__(self, provider="nous", *, base_url=None, api_key=None, api_key_env=None,
                  model=DEFAULT_MODEL, text_model=None, reasoning_effort="low", timeout=180,
-                 hermes_root=None, hermes_python=None, max_retries=1):
+                 hermes_root=None, hermes_python=None, max_workers=3, max_retries=2,
+                 persistent_bridge=True):
         if provider not in ("nous", "openai_compat"):
             raise ValueError("cloud provider must be nous or openai_compat")
         if type(timeout) not in (int, float) or not 0 < timeout < math.inf:
             raise ValueError("timeout must be positive and finite")
-        if type(max_retries) is not int or max_retries not in (0, 1):
-            raise ValueError("max_retries must be 0 or 1")
+        if type(max_retries) is not int or not 0 <= max_retries <= 3:
+            raise ValueError("max_retries must be an integer in 0..3")
+        if type(max_workers) is not int or not 1 <= max_workers <= 8:
+            raise ValueError("max_workers must be an integer in 1..8")
+        if type(persistent_bridge) is not bool:
+            raise ValueError("persistent_bridge must be a boolean")
         self.provider = provider
         self.model = _model(model)
         self.text_model = self.model if text_model is None else _model(text_model)
         self.reasoning_effort = _reasoning_effort(reasoning_effort)
         self.timeout = timeout
-        self.max_retries = max_retries
+        self.max_retries, self.max_workers = max_retries, max_workers
+        self.persistent_bridge = provider == "nous" and persistent_bridge
+        self._closed = False
         if provider == "nous":
             from engine.nous_vision import NousVisionClient
 
             if base_url is not None or api_key is not None or api_key_env is not None:
                 raise ValueError("Nous uses only its fixed endpoint and Hermes authentication")
             self.base_url = NOUS_BASE_URL
+            # Preserve the established constructor call at default settings.
+            worker_options: dict[str, Any] = {} if max_workers == 3 and persistent_bridge else dict(
+                max_workers=max_workers, persistent=persistent_bridge)
             self._nous = NousVisionClient(hermes_root=hermes_root, python=hermes_python,
-                                          model=self.model, timeout=timeout)
+                                          model=self.model, timeout=timeout, **worker_options)
         else:
             self.base_url = _base_url(base_url)
             if api_key is None and api_key_env is not None:
                 if not isinstance(api_key_env, str) or not api_key_env.strip():
                     raise ValueError("api_key_env must be an environment variable name")
                 api_key = os.environ.get(api_key_env)
-            if not isinstance(api_key, str) or not api_key or any(not 33 <= ord(c) <= 126 for c in api_key):
+            if not _api_key_is_valid(api_key):
                 raise ValueError("configure a valid api_key or a populated api_key_env")
             self._api_key = api_key
-            self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+            self._http = _DirectHTTP(self.base_url, max_workers)
+            self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), self._http)
+
+    def close(self):
+        self._closed = True
+        if self.provider == "nous":
+            self._nous.close()
+        else:
+            self._http.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
     def _send(self, body):
+        if self._closed:
+            raise CloudTransportError("client_closed")
         if self.provider == "nous":
-            from engine.nous_vision import MAX_REQUEST_BYTES, NousTransportError
+            from engine.nous_vision import MAX_REQUEST_BYTES, NETWORK_ERRORS, NousTransportError
 
             if len(json.dumps(body, ensure_ascii=False).encode("utf-8")) > MAX_REQUEST_BYTES:
                 raise ValueError("request exceeds Nous body size limit")
@@ -157,27 +278,13 @@ class OpenAICompatClient:
             except NousTransportError as exc:
                 # The subprocess serializes exception class names; direct
                 # OpenAI-compatible HTTP already classifies these by type.
-                kind = {"RemoteDisconnected": "connection_error", "ConnectionResetError": "connection_error",
-                        "ConnectionAbortedError": "connection_error", "worker_timeout": "timeout"}.get(exc.kind, exc.kind)
+                kind = exc.kind
+                if kind == "worker_timeout":
+                    kind = "timeout"
+                elif kind in NETWORK_ERRORS - {"TimeoutError", "URLError"}:
+                    kind = "connection_error"
                 raise CloudTransportError(kind, status=exc.status, retry_after=exc.retry_after) from None
-        request = urllib.request.Request(
-            self.base_url + "/chat/completions", method="POST",
-            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-            headers={"Authorization": "Bearer " + self._api_key, "Content-Type": "application/json"},
-        )
-        try:
-            with self._opener.open(request, timeout=self.timeout) as response:
-                return _strict_json(response.read())
-        except HTTPError as exc:
-            with exc:
-                retry_after = exc.headers.get("Retry-After") if exc.headers else None
-                raise CloudTransportError("http_error", status=exc.code, retry_after=retry_after) from None
-        except (URLError, OSError, HTTPException) as exc:
-            cause = exc.reason if isinstance(exc, URLError) else exc
-            kind = "timeout" if isinstance(cause, TimeoutError) else "connection_error"
-            raise CloudTransportError(kind) from None
-        except (UnicodeError, ValueError, RecursionError):
-            raise CloudTransportError("invalid_response_json") from None
+        return _http_json(self._opener, self.base_url + "/chat/completions", body, self.timeout, key=self._api_key)
 
     def _chat(self, content, *, model, reasoning_effort, max_output_tokens,
               json_mode, require_output_usage=False, before_retry=None):
@@ -194,17 +301,18 @@ class OpenAICompatClient:
         response = None
         retries = []
         try:
-            try:
-                response = self._send(body)
-            except CloudTransportError as exc:
-                if not self.max_retries or not exc.transient:
-                    raise
-                retry = dict(kind=exc.kind, status=exc.status)
-                if before_retry is not None and not before_retry(retry):
-                    raise
-                retries.append(retry)
-                time.sleep(RETRY_DELAY_SECONDS)
-                response = self._send(body)
+            for attempt in range(self.max_retries + 1):
+                try:
+                    response = self._send(body)
+                    break
+                except CloudTransportError as exc:
+                    if attempt >= self.max_retries or not exc.transient:
+                        raise
+                    retry = dict(kind=exc.kind, status=exc.status)
+                    if before_retry is not None and not before_retry(retry):
+                        raise
+                    retries.append(retry)
+                    time.sleep(RETRY_DELAY_SECONDS * 2**attempt)
             choices = response.get("choices") if isinstance(response, dict) else None
             if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
                 raise ValueError("cloud response has no valid choices")
@@ -229,7 +337,7 @@ class OpenAICompatClient:
             _receipt(exc, body, response, started, retries)
             raise
         return dict(raw=raw, usage=usage, elapsed_seconds=time.monotonic() - started,
-                    model=response.get("model") or model, request=body, response=response,
+                    model=(response or {}).get("model") or model, request=body, response=response,
                     transport_retries=retries)
 
     def chat_text(self, prompt, *, max_output_tokens=4096, json_mode=True, model=None,
@@ -240,13 +348,85 @@ class OpenAICompatClient:
         result = self._chat(prompt, model=self.text_model if model is None else _model(model),
                             reasoning_effort=reasoning_effort, max_output_tokens=max_output_tokens,
                             json_mode=json_mode)
-        result["parsed"] = None
+        return _parse_text(result, json_mode)
+
+
+def _parse_text(result, json_mode):
+    result["parsed"] = None
+    if json_mode:
+        try:
+            result["parsed"] = _strict_json(result["raw"])
+        except (ValueError, RecursionError):
+            pass  # Keep the raw completion and cost; invalid JSON is never retried.
+    return result
+
+
+class OllamaTextClient:
+    """Local text-only chat using the same completion envelope as cloud text."""
+
+    def __init__(self, endpoint="http://127.0.0.1:11434", model="qwen3:8b", *,
+                 num_ctx=8192, timeout=180, keep_alive="5m"):
+        from .ollama_review import _endpoint, _model as local_model
+
+        if not isinstance(endpoint, str) or any(c.isspace() or ord(c) < 32 or c in "\\?#" for c in endpoint):
+            raise ValueError("invalid loopback Ollama endpoint")
+        self.endpoint, self.model = _endpoint(endpoint), local_model(model)
+        if urlsplit(self.endpoint).port == 0:
+            raise ValueError("invalid Ollama port")
+        if type(num_ctx) is not int or num_ctx < 1:
+            raise ValueError("num_ctx must be a positive integer")
+        if type(timeout) not in (int, float) or not 0 < timeout < math.inf:
+            raise ValueError("timeout must be positive and finite")
+        self.num_ctx, self.timeout, self.keep_alive = num_ctx, timeout, keep_alive
+        self._http = _DirectHTTP(self.endpoint, 1)
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), self._http)
+
+    def close(self):
+        self._http.close()
+
+    def chat_text(self, prompt, *, max_output_tokens=4096, json_mode=True, model=None,
+                  reasoning_effort=_INHERIT):
+        from .ollama_review import _canonical_model, _model as local_model
+
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("chat prompt must be nonempty text")
+        if type(max_output_tokens) is not int or max_output_tokens < 1:
+            raise ValueError("max_output_tokens must be a positive integer")
+        if reasoning_effort is not _INHERIT:
+            _reasoning_effort(reasoning_effort)  # Ollama always disables thinking for this lane.
+        model = self.model if model is None else local_model(model)
+        body = dict(model=model, messages=[dict(role="user", content=prompt)], stream=False,
+                    think=False, keep_alive=self.keep_alive,
+                    options=dict(temperature=0, num_ctx=self.num_ctx, num_predict=max_output_tokens))
         if json_mode:
-            try:
-                result["parsed"] = _strict_json(result["raw"])
-            except (ValueError, RecursionError):
-                pass  # Keep the raw completion and cost for callers validating a specific schema.
-        return result
+            body["format"] = "json"
+        started = time.monotonic()
+        response, usage = None, _usage(None)
+        try:
+            response = _http_json(self._opener, self.endpoint + "/api/chat", body, self.timeout)
+            if not isinstance(response, dict):
+                raise ValueError("invalid Ollama response")
+            counters = {key: response[key] for key in ("prompt_eval_count", "eval_count") if key in response}
+            usage = _usage(dict(usage=dict(input_tokens=counters.get("prompt_eval_count"),
+                                           output_tokens=counters.get("eval_count"))))
+            usage["raw_usage"] = counters or None
+            if response.get("done") is not True or response.get("done_reason") != "stop" or response.get("error"):
+                raise ValueError("Ollama response did not finish normally")
+            returned = response.get("model")
+            if not isinstance(returned, str) or _canonical_model(returned) != _canonical_model(model):
+                raise ValueError("Ollama returned another model")
+            message = response.get("message")
+            raw = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(raw, str) or not raw.strip():
+                raise ValueError("Ollama returned empty/non-text content")
+            count = counters.get("eval_count")
+            if "eval_count" in counters and (type(count) is not int or not 0 < count <= max_output_tokens):
+                raise ValueError("Ollama returned invalid output token usage")
+        except Exception as exc:
+            _receipt(exc, body, response, started, usage=usage)
+            raise
+        return _parse_text(dict(raw=raw, usage=usage, elapsed_seconds=time.monotonic() - started,
+                                model=returned, request=body, response=response, transport_retries=[]), json_mode)
 
 
 def _image_payload(image, max_edge):
@@ -283,6 +463,7 @@ class CloudReviewAdapter:
                     adapter=ADAPTER, model=self.model, text_model=self.client.text_model,
                     reasoning_effort=self.client.reasoning_effort, timeout=self.client.timeout,
                     max_retries=self.client.max_retries,
+                    max_workers=self.client.max_workers, persistent_bridge=self.client.persistent_bridge,
                     image_max_edge=self.image_max_edge, supports_full_queue=True,
                     use_compact_protocol=self.use_compact_protocol,
                     protocol=POLICY if self.use_compact_protocol else None)

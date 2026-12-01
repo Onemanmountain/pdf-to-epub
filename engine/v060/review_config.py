@@ -1,12 +1,14 @@
 """Explicit local review configuration; external credentials never select a provider."""
 import json
+import os
 from pathlib import Path
 from typing import Any
 
-from .cloud_client import _base_url, _reasoning_effort
+from .cloud_client import _api_key_is_valid, _base_url, _reasoning_effort
 
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "review_config.json"
+_CLOUD = {"nous": "external", "openai_compat": "openai_compat"}
 
 
 def _integer(value, name, minimum=0):
@@ -27,6 +29,62 @@ def _boolean(value, name):
     return value
 
 
+def _bounded(value, name, minimum, maximum):
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise ValueError(f"{name} must be an integer in {minimum}..{maximum}")
+    return value
+
+
+def _text_screen(config, primary):
+    values = config.get("text_screen", {})
+    if not isinstance(values, dict):
+        raise ValueError("text_screen must be an object")
+    enabled = _boolean(values.get("enabled", False), "text_screen.enabled")
+    provider = values.get("provider", primary["provider"])
+    if provider not in ("nous", "openai_compat", "ollama"):
+        raise ValueError("text_screen.provider must be nous, openai_compat, or ollama")
+    default_workers, worker_limit = (1, 2) if provider == "ollama" else (3, 8)
+    default_model = {"nous": "openai/gpt-6-luna", "ollama": "qwen3:8b"}.get(provider, primary["model"])
+    result = dict(enabled=enabled, provider=provider,
+                  model=_text(values.get("model", default_model), "text_screen.model"),
+                  reasoning_effort=_reasoning_effort(values.get("reasoning_effort", "none")),
+                  max_candidates=_bounded(values.get("max_candidates", 30), "text_screen.max_candidates", 1, 200),
+                  chunk_chars=_bounded(values.get("chunk_chars", 3000), "text_screen.chunk_chars", 500, 12000),
+                  max_workers=_bounded(values.get("max_workers", default_workers), "text_screen.max_workers", 1, worker_limit))
+    if not enabled or provider == "ollama":
+        return result
+    section = config.get(_CLOUD[provider])
+    section = section if isinstance(section, dict) else {}
+    authorized = primary["provider"] == provider or section.get("enabled") is True
+    if provider == "nous":
+        # Paths identify the Hermes runtime, not credentials or consent to use them.
+        if not authorized:
+            raise ValueError("text_screen Nous requires external.enabled=true")
+        if any(key in values for key in ("api_key", "api_key_env", "base_url")):
+            raise ValueError("text_screen Nous uses only its fixed endpoint and Hermes authentication")
+        for key in ("hermes_root", "hermes_python"):
+            result[key] = values.get(key, primary.get(key) or section.get(key))
+    else:
+        # A distinct endpoint cannot inherit credentials approved for another origin.
+        base = _base_url(values.get("base_url", section.get("base_url")))
+        explicit = "api_key" in values or "api_key_env" in values
+        if values.get("base_url") is not None and not explicit and base != _base_url(section.get("base_url")):
+            raise ValueError("text_screen endpoint override requires its own credentials")
+        source = values if explicit or not authorized else primary if primary["provider"] == provider else section
+        key, env = source.get("api_key"), source.get("api_key_env")
+        if env is not None and (not isinstance(env, str) or not env or any(c.isspace() or c in "=\x00" for c in env)):
+            raise ValueError("invalid text_screen.api_key_env")
+        if ((key is not None and not _api_key_is_valid(key)) or (key is None and not env)
+                or (not authorized and key is None and not _api_key_is_valid(os.environ.get(env or "")))):
+            raise ValueError("text_screen needs an enabled openai_compat section or explicit valid credentials")
+        result["base_url"] = base
+        if key is not None:
+            result["api_key"] = key
+        else:
+            result["api_key_env"] = env
+    return result
+
+
 def resolve_review(path=None, *, review=None, model=None, max_calls=None,
                    output_token_budget=None, input_token_estimate_budget=None,
                    per_call_output_tokens=None, hermes_root=None, hermes_python=None):
@@ -40,7 +98,7 @@ def resolve_review(path=None, *, review=None, model=None, max_calls=None,
             _integer(per_call_output_tokens, "per_call_output_tokens", 1)
         return dict(provider="offline", model="offline", max_calls=0, output_token_budget=0,
                     input_token_estimate_budget=None, per_call_output_tokens=per_call_output_tokens or 2048,
-                    global_toc=global_toc)
+                    global_toc=global_toc, text_screen=dict(enabled=False))
 
     if review == "offline":
         # Explicit offline skips the file, even if absent or invalid.
@@ -77,6 +135,8 @@ def resolve_review(path=None, *, review=None, model=None, max_calls=None,
             raise ValueError("Ollama review needs ollama and local_budget objects in review_config.json")
     result: dict[str, Any] = dict(provider=provider, global_toc=global_toc,
                                  model=_text(model if model is not None else options.get("model"), f"{provider}.model"))
+    result["max_workers"] = _bounded(options.get("max_workers", 3 if cloud else 1),
+                                     f"{section}.max_workers", 1, 8 if cloud else 2)
     for name, override, minimum in (("max_calls", max_calls, 1), ("output_token_budget", output_token_budget, 1),
                                     ("per_call_output_tokens", per_call_output_tokens, 1)):
         result[name] = _integer(budget.get(name) if override is None else override, name, minimum)
@@ -110,4 +170,5 @@ def resolve_review(path=None, *, review=None, model=None, max_calls=None,
                 result[key] = _text(options[key], f"openai_compat.{key}")
         if not (result.get("api_key") or result.get("api_key_env")):
             raise ValueError("openai_compat requires api_key or api_key_env")
+    result["text_screen"] = _text_screen(config, result)
     return result
