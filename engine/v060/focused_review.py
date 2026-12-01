@@ -36,17 +36,22 @@ def encode(request):
         else:
             item.update(preceding_text=targets[c['after']]['text'] if c['after'] else None,
                         following_text=targets[c['before']]['text'] if c['before'] else None)
+            if c.get('centered_section_gap'):
+                item['centered_section_gap'] = True
         items.append(item)
     common=('你是扫描书籍的局部视觉检查员。只回答列出的疑点。附图是当前candidate的局部放大图，没有其他图。'
             '请直接看图，不要把归一化坐标当作图内像素。'
             '图像是原页裁图；bbox和crop_box均为原页归一化坐标。'
             '依据实际图像，不能根据常识猜字。每个candidate必须回答一次。reason用一句短话。')
     if candidates['kind']=='furniture':
+        cropped = any(list(r['crop_box']) != [0., 0., 1., 1.] for r in task['image_regions'])
+        view = ('附图是原书页顶部或底部的局部裁片，包含页边区域及紧邻正文。' if cropped
+                else '附图是完整书页。')
         separator=candidates['items'][0].get('header_separator')
         if separator:
             # Established header band + independently detected separator select
             # this geometric question; the model still has to confirm the pixels.
-            prompt=('请看完整书页，只判断位置，不判断文字的含义。指定文字是：'+items[0]['text']+
+            prompt=(view+'只判断位置，不判断文字的含义。指定文字是：'+items[0]['text']+
                     '。它是否在上方细横线的上面，并与横线下方的正文分开？'
                     'position只回答above（在横线上方）、below（在横线下方）或uncertain（看不清）。')
             schema={'type':'object','additionalProperties':False,'required':['position'],
@@ -54,7 +59,7 @@ def encode(request):
             state['separator_judgment']=True
             state['furniture']=True
             return prompt,schema,state
-        prompt=('附图是完整书页。判断指定文字是否仅是页眉或页码/页脚，还是正文、章标题、目录内容。'
+        prompt=(view+'判断指定文字是否仅是页眉或页码/页脚，还是正文、章标题、目录内容。'
                 '只看原图中的位置和排版。页眉应与正文区分离，通常位于上页边；页码在下页边。'
                 '上页边与正文分隔横线之间的栏目文字属于页眉；横线下方的章标题不能据此删除。'
                 '不能因文字短或像标题就删除。answer选header、footer、keep或uncertain。\n'
@@ -75,6 +80,8 @@ def encode(request):
                      'text时literal必须抄写该候选图中的全部可读文字，最多200字，不抄上下文图。'
                      'relation选continue（属于preceding_text同一项或段的续行）或independent（独立行/条目）。'
                      'no_text和uncertain时literal为空，relation为none。不得因为文字短、只有数字或看起来完整而跳过抄写。')
+        if any(item.get('centered_section_gap') for item in items):
+            instruction += '标记centered_section_gap的图只抄留白处的居中字符，不抄上下方正文；此类分节号通常为independent。'
         properties={'candidate':{'type':'integer','enum':list(range(len(items)))},
                     'answer':{'enum':['text','no_text','uncertain']},'literal':{'type':'string','maxLength':200},
                     'relation':{'enum':['continue','independent','none']},'reason':{'type':'string','maxLength':120}}
@@ -84,10 +91,15 @@ def encode(request):
     payload=dict(image_regions=task['image_regions'],candidates=items)
     if candidates['kind']=='missing' and len(items)==1:
         item=items[0]
-        prompt=('请准确抄写附图中的文字到literal。只抄图片，不抄下面的相邻原文；无文字则为空，看不清则uncertain=true。'
+        if item.get('centered_section_gap'):
+            instruction = ('附图位于章节标题或段落之间的居中留白处。中间可能是单独的汉字、阿拉伯分节数字（如一、二、1、2）或独立符号。'
+                           '请照实转写留白处居中的字符到literal，不抄图中上下方的正文。独立分节号通常continues_previous=false。'
+                           '若仅为污点或装饰线，literal=""；看不清则uncertain=true。')
+        else:
+            instruction = ('请准确抄写附图中的文字到literal。只抄图片，不抄下面的相邻原文；无文字则为空，看不清则uncertain=true。'
                 '再判断它是否接在前文后面、属于同一条目或段落：是则continues_previous=true，否则false。'
-                '前文未完的句子、数字列表或页码范围，其下一行仍属于同一条目。独立标题属于新条目。\n'
-                '前文：'+str(item['preceding_text'])+'\n后文：'+str(item['following_text']))
+                '前文未完的句子、数字列表或页码范围，其下一行仍属于同一条目。独立标题属于新条目。')
+        prompt = instruction+'\n前文：'+str(item['preceding_text'])+'\n后文：'+str(item['following_text'])
         schema={'type':'object','additionalProperties':False,'required':['literal','continues_previous','uncertain'],
                 'properties':{'literal':{'type':'string','maxLength':200},'continues_previous':{'type':'boolean'},'uncertain':{'type':'boolean'}}}
         state['simple_transcription']=True
@@ -139,7 +151,7 @@ def decode(raw,state):
         answer=response['answer'];c=state['items'][0];sid=c['source_id']
         structure=dict(role='running_'+answer,omitted=True) if answer in {'header','footer'} else None
         decision=dict(source_id=sid,status='edit' if structure else 'uncertain' if answer=='uncertain' else 'no_change',
-                      edits=[],structure=structure,reason='Local model judged the pre-nominated margin text against the full original page.')
+                      edits=[],structure=structure,reason='Local model judged the pre-nominated margin text against the supplied original page image.')
         return json.dumps(dict(decisions=[decision],systemic=None,source_layouts=[],source_additions=[]),ensure_ascii=False)
     if state.get('simple_transcription'):
         if (not isinstance(response,dict) or set(response)!={'literal','continues_previous','uncertain'}
