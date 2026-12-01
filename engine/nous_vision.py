@@ -3,9 +3,11 @@
 Hermes authentication runs in its installed interpreter, isolating dependencies
 and keeping credentials out of project configuration and saved evidence.
 """
+import atexit
 import base64
 import json
 import os
+import queue
 import re
 import threading
 import time
@@ -18,6 +20,12 @@ from .structure_binding import MultiVisionResult, VisionResult, digest
 MODEL = 'openai/gpt-6.1-sol'
 BASE = 'https://inference-api.nousresearch.com/v1'
 MAX_REQUEST_BYTES = 9_900_000  # Actual UTF-8 body, retaining 100 kB below upstream's 10 MB limit.
+NETWORK_ERRORS = frozenset({
+    'URLError', 'TimeoutError', 'worker_timeout', 'worker_exit', 'BrokenPipeError',
+    'RemoteDisconnected', 'BadStatusLine', 'CannotSendRequest', 'ResponseNotReady',
+    'IncompleteRead', 'ConnectionError', 'ConnectionResetError', 'ConnectionAbortedError',
+    'ConnectionRefusedError', 'socket.gaierror', 'gaierror', 'OSError',
+})
 
 
 class NousContextTooLarge(ValueError):
@@ -27,7 +35,7 @@ class NousContextTooLarge(ValueError):
 class NousTransportError(RuntimeError):
     def __init__(self,kind,status=None,retry_after=None):
         self.kind,self.status,self.retry_after=kind,status,retry_after
-        self.retryable=kind in ('URLError','TimeoutError','worker_timeout') or kind=='http_error' and status in (429,502,503,504)
+        self.retryable=kind in NETWORK_ERRORS or kind=='http_error' and status in (429,502,503,504)
         super().__init__('Nous bridge failed: '+str(kind)+' status='+str(status or 'unavailable'))
 
 
@@ -43,58 +51,196 @@ def retry_after_seconds(value):
     except (ValueError,TypeError,OverflowError):return None
 
 
+class _BridgeWorker:
+    """One borrowed pipe pair, with a deadline spanning both writes and reads."""
+
+    def __init__(self, command, env):
+        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, env=env)
+        self.requests = queue.Queue()
+        self._stop_lock = threading.Lock()
+        self._stopped = False
+        self.thread = threading.Thread(target=self._run, daemon=True, name='nous-bridge-io')
+        self.thread.start()
+
+    def _run(self):
+        proc = self.process
+        assert proc.stdin is not None and proc.stdout is not None
+        try:
+            with proc.stdin as writer, proc.stdout as reader:
+                while (job := self.requests.get()) is not None:
+                    payload, reply = job
+                    try:
+                        writer.write(payload + b'\n')
+                        writer.flush()
+                        line = reader.readline()
+                    except (OSError, ValueError):
+                        line = b''
+                    reply.put(line)
+                    if not line.endswith(b'\n'):
+                        break
+        except OSError:
+            pass  # Buffered stdin can raise again on close after a broken pipe.
+
+    def exchange(self, payload, timeout):
+        reply = queue.Queue(maxsize=1)
+        with self._stop_lock:
+            if self._stopped:
+                raise NousTransportError('client_closed')
+            self.requests.put((payload, reply))
+        try:
+            line = reply.get(timeout=timeout)
+        except queue.Empty:
+            raise NousTransportError('worker_timeout') from None
+        if not line.endswith(b'\n'):
+            raise NousTransportError('worker_exit')
+        return line
+
+    def close(self):
+        with self._stop_lock:
+            if self._stopped:
+                return
+            self._stopped = True
+            self.requests.put(None)  # Idle worker closes stdin (EOF) for a graceful exit.
+            try:
+                self.process.wait(timeout=.25)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+            self.thread.join()
+
+
 class NousVisionClient:
     def __init__(self, *, hermes_root=None, python=None, model=MODEL,
-                 timeout=300, record=None, json_mode=False):
-        self.root = Path(hermes_root or Path(os.environ['LOCALAPPDATA'])/'hermes'/'hermes-agent')
+                 timeout=300, record=None, json_mode=False, max_workers=3, persistent=True):
+        if type(max_workers) is not int or not 1 <= max_workers <= 8:
+            raise ValueError('max_workers must be an integer in 1..8')
+        if type(persistent) is not bool:
+            raise ValueError('persistent must be a boolean')
+        self.root = Path(hermes_root or Path(os.environ.get('LOCALAPPDATA', Path.home()/'AppData'/'Local'))/'hermes'/'hermes-agent')
         self.python = Path(python or self.root/'venv'/'Scripts'/'python.exe')
-        if not self.python.is_file() or not (self.root/'hermes_cli'/'auth.py').is_file():
-            raise RuntimeError('Hermes runtime/auth loader unavailable')
         self.model, self.timeout, self.record = model, timeout, record
         self.json_mode = json_mode
-        # One book shares this client: a cooldown also gates queued workers.
-        self._send_lock=threading.Lock()
-        self._unavailable=None
+        self.max_workers, self.persistent = max_workers, persistent
+        self._send_lock = threading.Lock()  # Legacy NousAdapter temporarily changes timeout.
+        self._backoff_lock = threading.Lock()
+        self._cooldown_until = 0
+        self._unavailable = None
+        self._pool = queue.LifoQueue(maxsize=max_workers)
+        for _ in range(max_workers):
+            self._pool.put_nowait(None)
+        self._pool_ready = threading.Condition()
+        self._workers = set()
+        self._closed = False
+
+    def _command(self):
+        if not self.python.is_file() or not (self.root/'hermes_cli'/'auth.py').is_file():
+            raise RuntimeError('Hermes runtime/auth loader unavailable')
+        env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONDONTWRITEBYTECODE='1')
+        env.pop('PYTHONPATH', None)
+        return [str(self.python), '-B', str(Path(__file__).with_name('nous_bridge.py'))], env
+
+    def _borrow(self):
+        with self._pool_ready:
+            self._pool_ready.wait_for(lambda: self._closed or not self._pool.empty())
+            if self._closed:
+                raise NousTransportError('client_closed')
+            worker = self._pool.get_nowait()
+            try:
+                if worker is not None and worker.process.poll() is not None:
+                    worker.close()
+                    self._workers.discard(worker)
+                    worker = None
+                if worker is None and self.persistent:
+                    command, env = self._command()
+                    worker = _BridgeWorker(command + ['--persistent'], env)
+                    if not self._workers:
+                        atexit.register(self.close)
+                    self._workers.add(worker)
+                return worker
+            except BaseException:
+                self._pool.put_nowait(None)
+                self._pool_ready.notify()
+                raise
+
+    def _release(self, worker, healthy):
+        if worker is not None and not healthy:
+            worker.close()
+        with self._pool_ready:
+            if worker is not None and not healthy:
+                self._workers.discard(worker)
+            if not self._closed:
+                self._pool.put_nowait(worker if healthy else None)
+                self._pool_ready.notify()
+
+    def close(self):
+        """Close this client, including idle and borrowed child processes."""
+        with self._pool_ready:
+            self._closed = True
+            self._pool_ready.notify_all()
+            workers = tuple(self._workers)
+            self._workers.clear()
+        for worker in workers:
+            worker.close()
+        atexit.unregister(self.close)
 
     def _send(self, action, body=None):
-        with self._send_lock:
-            if self._unavailable is not None:raise self._unavailable
-            for attempt in range(3):
-                try:
-                    return self._send_once(action,body)
-                except NousTransportError as exc:
-                    if not exc.retryable:raise
-                    delay=max((60 if exc.status==429 else 5)*2**attempt,
-                              retry_after_seconds(exc.retry_after) or 0)
-                    # A persistent outage stops this client for this run. Outer
-                    # semantic retries must not restart the network retry budget.
-                    if attempt==2 or delay>300:
+        for attempt in range(3):
+            while True:
+                with self._backoff_lock:
+                    if self._unavailable is not None:
+                        raise self._unavailable
+                    remaining = self._cooldown_until - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(remaining, 60))
+            try:
+                return self._send_once(action, body)
+            except NousTransportError as exc:
+                if not exc.retryable:
+                    raise
+                delay = max((60 if exc.status == 429 else 5) * 2**attempt,
+                            retry_after_seconds(exc.retry_after) or 0)
+                with self._backoff_lock:
+                    if attempt == 2 or delay > 300:
                         self._unavailable=exc
                         raise
-                    print(json.dumps(dict(event='transport_backoff',status=exc.status,
-                                          seconds=delay,attempt=attempt+1)),flush=True)
-                    while delay>0:
-                        interval=min(60,delay);time.sleep(interval);delay-=interval
+                    self._cooldown_until = max(self._cooldown_until, time.monotonic() + delay)
+                print(json.dumps(dict(event='transport_backoff', status=exc.status,
+                                      seconds=delay, attempt=attempt+1)), flush=True)
 
     def _send_once(self, action, body=None):
         request = dict(action=action, hermes_root=str(self.root),
                        timeout=self.timeout, body=body)
-        env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONDONTWRITEBYTECODE='1')
-        env.pop('PYTHONPATH',None)
+        payload = json.dumps(request, ensure_ascii=False).encode('utf-8')
+        worker = self._borrow()
+        healthy = False
         try:
-            result = subprocess.run([str(self.python),'-B',str(Path(__file__).with_name('nous_bridge.py'))],
-                input=json.dumps(request,ensure_ascii=False).encode('utf-8'),
-                stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env,timeout=self.timeout+60)
-        except subprocess.TimeoutExpired:
-            if self.record:self.record(action,body,dict(bridge_error='worker_timeout'))
-            raise NousTransportError('worker_timeout') from None
-        try:
-            data = json.loads(result.stdout.decode('utf-8'))
-        except (ValueError,UnicodeError):
-            raise RuntimeError('Nous bridge returned invalid JSON') from None
+            returncode = 0
+            if worker is not None:
+                raw = worker.exchange(payload, request['timeout']+60)
+            else:
+                command, env = self._command()
+                result = subprocess.run(command, input=payload, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, env=env, timeout=request['timeout']+60)
+                raw, returncode = result.stdout, result.returncode
+            try:
+                data = json.loads(raw.decode('utf-8'))
+                if not isinstance(data, dict):
+                    raise ValueError('expected a bridge JSON object')
+            except (ValueError, RecursionError):
+                raise NousTransportError('invalid_response_json') from None
+            healthy = True  # HTTP errors are valid messages; the process may be reused.
+        except (subprocess.TimeoutExpired, NousTransportError) as exc:
+            kind = exc.kind if isinstance(exc, NousTransportError) else 'worker_timeout'
+            if self.record:
+                self.record(action, body, dict(bridge_error=kind))
+            raise NousTransportError(kind) from None
+        finally:
+            self._release(worker, healthy)
         if self.record:
             self.record(action,body,data)
-        if result.returncode or data.get('bridge_error'):
+        if returncode or data.get('bridge_error'):
             raise NousTransportError(data.get('bridge_error','worker_exit'),data.get('status'),data.get('retry_after'))
         return data
 
