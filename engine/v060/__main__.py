@@ -1,18 +1,29 @@
 """Daily v060 entry point with local rules and explicitly budgeted review."""
 import argparse
+from contextlib import ExitStack
 from functools import partial
 import json
 from pathlib import Path
 import time
 from engine.v050.document import ingest, digest, save_json
 from .runner import run
-from .cloud_client import CloudReviewAdapter, OpenAICompatClient
+from .cloud_client import CloudReviewAdapter, OllamaTextClient, OpenAICompatClient
 from .local import PASSES, normalize_passes
 from .review_config import resolve_review
 from . import __version__
 
 
 RUNTIME_CONTRACT = Path(__file__).resolve().parents[2] / "docs" / "V064_RUNTIME_CONTRACT.md"
+_CLOUD = {"nous", "openai_compat"}
+_CONNECTION = ("base_url", "api_key", "api_key_env", "hermes_root", "hermes_python", "timeout")
+
+
+def _cloud_client(stack, settings, max_workers):
+    client = OpenAICompatClient(**{key: settings.get(key) for key in (
+        "provider", "model", "text_model", "reasoning_effort", *_CONNECTION) if key != "timeout" or key in settings},
+        max_workers=max_workers)
+    stack.callback(client.close)
+    return client
 
 
 def result_summary(report, outdir):
@@ -52,6 +63,12 @@ def main(argv=None):
     parser.add_argument("--no-global-toc", action="store_true", help="Disable cloud book-wide table of contents planning")
     parser.add_argument("--no-punctuation-normalize", action="store_true", help="Preserve half-width punctuation in Chinese prose")
     parser.add_argument("--review-config", help="Review JSON file; defaults to repository review_config.json")
+    screen = parser.add_mutually_exclusive_group()
+    screen.add_argument("--text-screen", dest="text_screen", action="store_true", default=None)
+    screen.add_argument("--no-text-screen", dest="text_screen", action="store_false")
+    parser.add_argument("--screen-provider", choices=("nous", "openai_compat", "ollama"))
+    parser.add_argument("--screen-model")
+    parser.add_argument("--max-workers", type=int)
     parser.add_argument("--model")
     parser.add_argument("--max-calls", type=int)
     parser.add_argument("--output-token-budget", type=int)
@@ -84,7 +101,9 @@ def main(argv=None):
             max_calls=args.max_calls, output_token_budget=args.output_token_budget,
             input_token_estimate_budget=args.input_token_estimate_budget,
             per_call_output_tokens=args.per_call_output_tokens,
-            hermes_root=args.hermes_root, hermes_python=args.hermes_python)
+            hermes_root=args.hermes_root, hermes_python=args.hermes_python,
+            text_screen=False if args.resume_implementation_update else args.text_screen,
+            screen_provider=args.screen_provider, screen_model=args.screen_model)
     except ValueError as exc:
         parser.error(str(exc))
     if args.sample_pages < 0:
@@ -111,7 +130,19 @@ def main(argv=None):
         parser.error(str(exc))
     if any(value < 1 for value in args.review_page + args.review_boundary):
         parser.error("physical page and boundary numbers start at one")
+    max_workers = settings.get("max_workers", 1) if args.max_workers is None else args.max_workers
+    if not 1 <= max_workers <= 8:
+        parser.error("--max-workers must be in 1..8")
+    if settings["text_screen"]["enabled"] and settings["provider"] not in _CLOUD:
+        parser.error("text screening requires a cloud vision verifier (--review nous or openai_compat)")
+    # ExitStack invokes every registered close, even if setup, run or another close raises.
+    with ExitStack() as stack:
+        return _execute(args, settings, max_workers, parser, stack)
+
+
+def _execute(args, settings, max_workers, parser, stack):
     callback, model, transport = None, "offline", None
+    client = None
     image_loader = None
     toc_callback = None
     global_toc = False
@@ -137,11 +168,9 @@ def main(argv=None):
         else:
             transport = callback.preflight()
             transport.update(image_policy=IMAGE_POLICY, image_max_edge=settings["image_max_edge"])
-    elif settings["provider"] in {"nous", "openai_compat"}:
+    elif settings["provider"] in _CLOUD:
         from .local_images import render_local_images
-        client = OpenAICompatClient(**{key: settings.get(key) for key in (
-            "provider", "model", "text_model", "reasoning_effort", "timeout", "base_url",
-            "api_key", "api_key_env", "hermes_root", "hermes_python")})
+        client = _cloud_client(stack, settings, max_workers)
         callback = CloudReviewAdapter(client, use_compact_protocol=settings["use_compact_protocol"],
                                       image_max_edge=settings["image_max_edge"])
         model, transport = settings["model"], callback.transport_identity()
@@ -149,6 +178,27 @@ def main(argv=None):
         global_toc = settings["global_toc"] and not args.no_global_toc and not args.resume_implementation_update
         if global_toc:
             toc_callback = client.chat_text
+    screen_cfg = settings["text_screen"]
+    screen_callback = screen_vision_callback = screen_config = None
+    if screen_cfg["enabled"] and not args.resume_implementation_update:
+        assert client is not None  # main has already required a cloud vision backend.
+        provider = screen_cfg["provider"]
+        if provider == "ollama":
+            screener = OllamaTextClient(**{key: screen_cfg[key] for key in (
+                "endpoint", "model", "num_ctx", "timeout", "keep_alive")})
+            stack.callback(screener.close)
+            screen_callback = screener.chat_text
+        else:
+            compatible = provider == settings["provider"] and all(
+                screen_cfg[key] == settings.get(key) for key in _CONNECTION if key in screen_cfg)
+            screener = client if compatible else _cloud_client(stack, screen_cfg, screen_cfg["max_workers"])
+            screen_callback = partial(screener.chat_text, model=screen_cfg["model"],
+                                      reasoning_effort=screen_cfg["reasoning_effort"])
+        screen_vision_callback = CloudReviewAdapter(client, use_compact_protocol=False,
+                                                    image_max_edge=settings["image_max_edge"])
+        # No credentials or environment-variable values in the persisted identity.
+        screen_config = {key: value for key, value in screen_cfg.items() if key not in {"api_key", "api_key_env"}}
+        screen_config["image_max_edge"] = min(1200, settings["image_max_edge"])
     folder, parse_record = args.input, None
     if folder is None:
         destination = Path(args.outdir).resolve().with_name(Path(args.outdir).name + "-parser")
@@ -185,6 +235,8 @@ def main(argv=None):
                  legacy_dir=args.legacy_dir, legacy_manual=args.legacy_manual, legacy_seed=args.legacy_seed,
                  ingest_receipt=parse_record, resume_implementation_update=args.resume_implementation_update,
                  toc_callback=toc_callback, global_toc=global_toc,
+                 max_workers=max_workers, text_screen=screen_cfg["enabled"], screen_callback=screen_callback,
+                 screen_vision_callback=screen_vision_callback, screen_config=screen_config,
                  normalize_punctuation=not args.no_punctuation_normalize)
     print(json.dumps(result_summary(report, args.outdir), ensure_ascii=False))
     return 0

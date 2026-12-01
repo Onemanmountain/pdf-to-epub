@@ -56,6 +56,25 @@ class BlankAndGapTests(unittest.TestCase):
         with patch('engine.v060.visual_candidates._ink_components', side_effect=AssertionError('dense fast path')):
             self.assertIsNone(_blank_evidence(mask))
 
+    def test_secondary_blank_threshold_tolerates_pale_dust_but_rejects_faint_glyphs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'pale.pdf'
+            with pymupdf.open() as pdf:
+                dust_page = pdf.new_page(width=500, height=700)
+                dust_page.draw_rect((100, 200, 101.5, 203.0), color=None, fill=(210 / 255, 210 / 255, 210 / 255))
+                glyph_page = pdf.new_page(width=500, height=700)
+                glyph_page.draw_rect((240, 340, 248, 348), color=None, fill=(200 / 255, 200 / 255, 200 / 255))
+                pdf.save(path)
+            document = dict(pdf=str(path), input_digest='pale', page_count=2, blocks=[], markdown='',
+                            input_hashes=dict(pdf=sha256(path.read_bytes()).hexdigest(), assets={}))
+            prepared = dict(blocks=[], issues=[
+                dict(issue_id='u0', source_ids=[], page=0, kind='unparsed_page', severity='medium', reason='blank'),
+                dict(issue_id='u1', source_ids=[], page=1, kind='unparsed_page', severity='medium', reason='faint'),
+            ], stats={})
+            inventory = detect(document, prepared)
+            self.assertIn('0', inventory['blank_pages'])
+            self.assertNotIn('1', inventory['blank_pages'])
+
     def test_centered_single_stroke_and_gap_filters(self):
         mask = Image.new('L', (1000, 1000))
         d = ImageDraw.Draw(mask)

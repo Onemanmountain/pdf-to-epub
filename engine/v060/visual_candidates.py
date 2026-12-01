@@ -83,7 +83,7 @@ def _ink_components(mask):
             yield (x0, y0, x1 + 1, y1 + 1), area
 
 
-def _blank_evidence(mask):
+def _blank_evidence(mask, *, max_speck_area=9, max_speck_edge=3, max_speck_ratio=0.002):
     # Only the outer scanner border is excluded. A short line or an isolated
     # glyph can be content even when the total ink fraction is extremely low.
     core = mask.crop(_pixel([.05, .04, .95, .96], mask.width, mask.height))
@@ -94,7 +94,7 @@ def _blank_evidence(mask):
     removed = 0
     for (x0, y0, x1, y1), area in _ink_components(core):
         width, height = x1 - x0, y1 - y0
-        if area < 10 and max(width, height) < 4:
+        if area <= max_speck_area and max(width, height) <= max_speck_edge:
             removed += area
         elif (not rule and width >= .3 * core.width and height <= max(1, .002 * core.height)
               and area >= .95 * width * height):
@@ -102,6 +102,8 @@ def _blank_evidence(mask):
         else:
             # Keep even borderline shapes that cannot be identified as dust.
             return None
+    if removed / (core.width * core.height) > max_speck_ratio:
+        return None
     return dict(ink_ratio=ink_ratio, speck_pixels_removed=removed, significant_components=0,
                 connected_line_bands=int(rule), decorative_rule=rule,
                 content_box=[.05, .04, .95, .96])
@@ -323,7 +325,12 @@ def detect(document, prepared):
             if page in unparsed and _blank_evidence(mask) is not None:
                 # A light scan can contain legible ink below the main detector's threshold.
                 original = pdf[page]
-                blank = _blank_evidence(_mask(original, threshold=220))
+                blank = _blank_evidence(
+                    _mask(original, threshold=220),
+                    max_speck_area=19,
+                    max_speck_edge=11,
+                    max_speck_ratio=0.00015,
+                )
                 if blank is not None and not original.get_text().strip():
                     result['blank_pages'][str(page)] = blank
             rows=pages.get(page,[])
