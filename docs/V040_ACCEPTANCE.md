@@ -6,8 +6,8 @@
 
 | 书名 | Markdown | EPUB | 实际核验范围 |
 | --- | --- | --- | --- |
-| 读书的方法与艺术 | [book.md](D:/Documents/pdf-to-epub/runs/v040-20261015/book-rebuild-11-art-content-resumed/accepted/book.md) | [book.epub](D:/Documents/pdf-to-epub/runs/v040-20261015/book-rebuild-11-art-content-resumed/accepted/book.epub) | 200页；484个正文单元；38项正文导航；169处跨页段界；原图与成品均无脚注；影印与资源 |
-| 漫长的革命 | [book.md](D:/Documents/pdf-to-epub/runs/v040-20261015/book-rebuild-20-long-continuation-resumed/accepted/book.md) | [book.epub](D:/Documents/pdf-to-epub/runs/v040-20261015/book-rebuild-20-long-continuation-resumed/accepted/book.epub) | 250页；1421个正文单元；49组标题、48项正文导航；78条脚注；214处跨页段界；影印与资源 |
+| 读书的方法与艺术 | `runs/v040-20261015/book-rebuild-11-art-content-resumed/accepted/book.md` | `runs/v040-20261015/book-rebuild-11-art-content-resumed/accepted/book.epub` | 200页；484个正文单元；38项正文导航；169处跨页段界；原图与成品均无脚注；影印与资源 |
+| 漫长的革命 | `runs/v040-20261015/book-rebuild-20-long-continuation-resumed/accepted/book.md` | `runs/v040-20261015/book-rebuild-20-long-continuation-resumed/accepted/book.epub` | 250页；1421个正文单元；49组标题、48项正文导航；78条脚注；214处跨页段界；影印与资源 |
 
 两本的 Markdown 所依赖图片、来源账及全部成品文件继续保存在各自的 accepted 目录。需要移动 Markdown 时，应连同该目录内的资源一并保留；EPUB 自含资源。
 
@@ -16,8 +16,8 @@
 - **原始输入与完整重建：** 原PDF及未污染初始解析保留。中断后的已完成结果通过原始请求、图像、响应、来源与检查点复验后接续，历史与新观察分别记录，没有整书重新请求模型，也没有把旧票伪装成新授权。最终再次对两套原始输入逐文件核对，6个与5个文件均等于生产前清单。
 - **实际 MD / EPUB：** 全文来源拥有范围、顺序、正文和注释内容等价、标题层级及唯一导航落点、NCX、脚注引用与回链、实际段落归属、严格XML/XHTML和图像资源均通过。长书的50个包级导航链接由48项正文TOC和2项landmarks组成，不是50章。
 - **当前完整回归：** `mixed-retention-full-77` 自然退出0，822项中821项通过、1项因历史私有材料缺失跳过，零失败、零错误。测试前后及交付时的137个Python文件逐文件相同；独立77增量复审对应同一代码。
-- **独立成品复审：** [第一本复审45](D:/Documents/pdf-to-epub/runs/v040-20261015/independent-book-review/art11-final-45/REVIEW.md)与[第二本LONG20终审](D:/Documents/pdf-to-epub/runs/v040-20261015/independent-book-review/long20-continuation/REVIEW.md)均通过，无未关闭阻断项。第一本绑定其108文件的原生产副本；第二本绑定当前137文件的77副本，各自原生产者与证据分别核验，未用新版摘要代替旧版来源。
-- **最终交付核对：** [acceptance-result.json](D:/Documents/pdf-to-epub/runs/v040-20261015/final-delivery-v040/acceptance-result.json)于2026-10-19 10:38实际生成，核对四个成品、全部成品目录文件、两份独立报告及证据摘要、原输入和当前回归代码。验证程序自然退出0。
+- **独立成品复审：** 第一本复审45（`runs/v040-20261015/independent-book-review/art11-final-45/REVIEW.md`）与第二本LONG20终审（`runs/v040-20261015/independent-book-review/long20-continuation/REVIEW.md`）均通过，无未关闭阻断项。第一本绑定其108文件的原生产副本；第二本绑定当前137文件的77副本，各自原生产者与证据分别核验，未用新版摘要代替旧版来源。
+- **最终交付核对：** `runs/v040-20261015/final-delivery-v040/acceptance-result.json`于2026-10-19 10:38实际生成，核对四个成品、全部成品目录文件、两份独立报告及证据摘要、原输入和当前回归代码。验证程序自然退出0。
 
 独立终审首次失败来自审计器在历史段落之间传递字典迭代顺序的问题。修复限于独立审计器；先验证派生与归档状态精确相同，再恢复归档的迭代顺序。真实69条局部历史记录与篡改反例复验通过后，完整终审第二次自然退出0。首次日志及修复证据保留，未修改成品以迎合检查。
 

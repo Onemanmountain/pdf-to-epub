@@ -6,7 +6,7 @@
 
 ## 一、配置文件位置与授权门禁
 
-仓库默认加载根目录下的 [review_config.json](review_config.json)，该文件保持 `provider: "ollama"` 零费用本地默认设置。
+仓库默认加载根目录下的 [review_config.json](../review_config.json)，该文件保持 `provider: "ollama"` 零费用本地默认设置。
 
 启用任何外部云端模型时，推荐复制公开模板 [review_config.openai_compat.example.json](../review_config.openai_compat.example.json) 为 `review_config.local.json`（已被 `.gitignore` 忽略），然后通过命令行 `--review-config review_config.local.json` 指定。仅凭命令行参数（如 `--review openai_compat`）或环境变量中存在 API 密钥，而配置文件未显式设为对应 `provider` 与正数预算时，引擎会拒绝发起外部请求。
 

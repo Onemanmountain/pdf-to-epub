@@ -11,10 +11,10 @@
 以下为本机 PowerShell 示例；在项目根目录执行，选择一个新的输出目录。它不启动新 OCR 或外部复核：
 
 ```powershell
-& 'C:\Users\29698\mineru-venv\Scripts\python.exe' -B -m engine `
-  --input 'D:\Documents\pdf-to-epub\runs\v040-20261014\original-inputs\读书的方法与艺术' `
-  --outdir 'D:\Documents\pdf-to-epub\runs\v060-local-demo-art' `
-  --title '读书的方法与艺术' `
+python -B -m engine `
+  --input 'D:\Books\parsed-book' `
+  --outdir 'D:\Books\parsed-book-v060' `
+  --title '示例书名' `
   --review offline --sample-pages 3 --seed 5019
 ```
 

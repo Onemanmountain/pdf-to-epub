@@ -17,7 +17,7 @@ epub_verify.py — MinerU 产物（markdown）的可疑点三级校验漏斗
   python epub_verify.py --md xxx.md --pdf xxx.pdf --mid <middle_json目录> \
       --out 修正后.md --report report.json [--no-judge] [--max-flags 30]
 
-模型默认在 C:/Users/29698/models/，--qwen3/--qwen2vl 可覆盖。
+模型默认在 ./models/（可通过 MODELS_ROOT 环境变量或 --qwen3/--qwen2vl 覆盖）。
 两模型串行加载，用完卸载，避免爆显存。
 """
 import argparse, io, json, os, re, sys
