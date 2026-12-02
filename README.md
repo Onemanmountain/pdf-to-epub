@@ -1,6 +1,6 @@
 # pdf-to-epub
 
-将扫描版中文 PDF（Portable Document Format，便携式文档格式）转换为结构清晰、适合电子墨水屏与移动端阅读的重排 Markdown 与 EPUB（Electronic Publication，电子出版物）。**当前日常统一入口为 `python -m engine`（v0.6.5）**，命令行、Gradio 图形界面（`gui.py`）与 PowerShell 启动器（`scripts\pdf-to-epub.ps1`）共用同一执行引擎。
+将扫描版中文 PDF（Portable Document Format，便携式文档格式）转换为结构清晰、适合电子墨水屏与移动端阅读的重排 Markdown 与 EPUB（Electronic Publication，电子出版物）。**当前日常统一入口为 `python -m engine`（v0.6.6）**，命令行、Gradio 图形界面（`gui.py`）与 PowerShell 启动器（`scripts\pdf-to-epub.ps1`）共用同一执行引擎。
 
 系统以“MinerU 初稿 + 确定性版面整理 + 视觉大模型原图核验”为主线，支持**本机 Ollama 零费用后端**与**标准 OpenAI 兼容接口（`openai_compat`）**两种平级后端；所有正文文字修订均须对照原 PDF 图像确认，纯文本大模型仅用于全书目录规划与异常定位筛查，不凭语义猜测直接修改正文文字。
 
@@ -25,7 +25,7 @@ PDF -> MinerU 本地解析（初稿文本、坐标与插图）
 - Python 虚拟环境及项目依赖（见 `requirements.txt`）；
 - Pandoc >= 3.6.4（引擎自动探测本机安装位置，亦可通过环境变量 `PANDOC` 指定）；
 - 仅在传入 `--pdf` 从头解析时需要已安装的 `mineru-kit`；已有 MinerU 解析目录可直接复用；
-- 图形界面另需 `gradio`。
+- 图形界面另需安装 `gradio`（可直接运行 `pip install -r requirements-gui.txt`）。
 
 ### 1. 本机 Ollama 零费用模式（默认）
 
@@ -38,7 +38,7 @@ python -m engine --input "D:\Books\parsed-book" --title "书名"
 # 直接从原始 PDF 启动（先调用本地 MinerU 解析）
 python -m engine --pdf "D:\Books\book.pdf" --title "书名"
 
-# PowerShell 与 Gradio 图形界面入口
+# PowerShell 与 Gradio 图形界面入口（图形界面可直接选择 PDF 并在线填写云端接口与密钥）
 .\scripts\pdf-to-epub.ps1 -InputFolder "D:\Books\parsed-book" -Title "书名"
 python gui.py
 ```

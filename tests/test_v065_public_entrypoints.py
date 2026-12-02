@@ -80,6 +80,195 @@ class PublicEntrypointTests(unittest.TestCase):
             self.assertEqual(args[args.index('--screen-min-confidence') + 1], 'high')
             self.assertEqual(args[args.index('--screen-max-candidates') + 1], '0')
 
+    def test_gui_build_command_supports_optional_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {'OPENAI_API_KEY': 'sk-fixture-test-key'}):
+                cmd = gui.build_command(
+                    input_folder=tmp,
+                    review='openai_compat',
+                    review_config=str(EXAMPLE_CONFIG),
+                    markdown_only=True,
+                    global_toc=False,
+                    punctuation_normalize=False,
+                    screen_model='gpt-4o-mini',
+                    screen_max_candidates=0,
+                    screen_min_confidence='medium',
+                )
+            self.assertIn('--markdown-only', cmd)
+            self.assertIn('--no-global-toc', cmd)
+            self.assertIn('--no-punctuation-normalize', cmd)
+            self.assertEqual(cmd[cmd.index('--screen-model') + 1], 'gpt-4o-mini')
+            self.assertEqual(cmd[cmd.index('--screen-max-candidates') + 1], '0')
+            self.assertEqual(cmd[cmd.index('--screen-min-confidence') + 1], 'medium')
+
+    def test_gui_cloud_config_save_and_load_preserve_secret_and_respect_nous(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / 'review_config.local.json'
+            empty = gui.load_local_cloud_defaults(cfg)
+            self.assertFalse(empty['exists'])
+            self.assertEqual(empty['default_mode'], 'ollama')
+
+            with self.assertRaises(ValueError):
+                gui.save_cloud_config('ftp://bad', 'sk-test-key-1234', 'gpt-4o', config_path=cfg)
+            with self.assertRaises(ValueError):
+                gui.save_cloud_config('https://api.openai.com/v1', '', 'gpt-4o', config_path=cfg)
+            with self.assertRaises(ValueError):
+                gui.save_cloud_config('https://api.openai.com/v1', 'sk-test-key-1234', '', config_path=cfg)
+
+            msg = gui.save_cloud_config(
+                'https://api.openai.com/v1/',
+                'sk-test-key-1234',
+                'gpt-4o',
+                screen_enabled=True,
+                screen_model='gpt-4o-mini',
+                max_workers=4,
+                screen_max_candidates='',
+                screen_min_confidence='high',
+                config_path=cfg,
+            )
+            self.assertIn('已保存', msg)
+            saved = json.loads(cfg.read_text(encoding='utf-8'))
+            self.assertEqual(saved['provider'], 'openai_compat')
+            self.assertEqual(saved['openai_compat']['base_url'], 'https://api.openai.com/v1')
+            self.assertEqual(saved['openai_compat']['api_key'], 'sk-test-key-1234')
+            self.assertEqual(saved['text_screen']['model'], 'gpt-4o-mini')
+            self.assertEqual(saved['text_screen']['max_candidates'], 200)
+
+            # Re-saving with blank key preserves existing key; saved raw key is never returned in UI defaults.
+            gui.save_cloud_config(
+                'https://api.example.com/v1',
+                '',
+                'gpt-4o',
+                screen_max_candidates='0',
+                config_path=cfg,
+            )
+            loaded = gui.load_local_cloud_defaults(cfg)
+            self.assertEqual(loaded['default_mode'], 'cloud')
+            self.assertEqual(loaded['provider'], 'openai_compat')
+            self.assertTrue(loaded['has_saved_key'])
+            self.assertNotIn('sk-test-key-1234', json.dumps(loaded, ensure_ascii=False))
+            self.assertEqual(loaded['screen_max_candidates'], '0')
+
+            # Existing local nous config is recognized cleanly when .hermes exists, and respects nous saving.
+            hermes_dir = Path(tmp) / '.hermes'
+            hermes_dir.mkdir()
+            nous_cfg = Path(tmp) / 'nous.json'
+            gui.save_cloud_config(
+                '',
+                '',
+                'openai/gpt-6.2-sol',
+                screen_enabled=True,
+                screen_model='openai/gpt-6-luna',
+                max_workers=3,
+                cloud_provider='nous',
+                config_path=nous_cfg,
+            )
+            nous_defaults = gui.load_local_cloud_defaults(nous_cfg, hermes_home=hermes_dir)
+            self.assertEqual(nous_defaults['default_mode'], 'cloud')
+            self.assertEqual(nous_defaults['cloud_provider'], 'nous')
+            self.assertTrue(nous_defaults['hermes_available'])
+            self.assertEqual(nous_defaults['model'], 'openai/gpt-6.2-sol')
+            self.assertEqual(nous_defaults['screen_model'], 'openai/gpt-6-luna')
+            self.assertNotIn('nous', nous_defaults['status_markdown'].lower())
+
+            # Public users without .hermes do not see Hermes channel switching or labels.
+            public_defaults = gui.load_local_cloud_defaults(cfg, hermes_home=Path(tmp) / 'no-hermes')
+            self.assertFalse(public_defaults['hermes_available'])
+            self.assertEqual(public_defaults['cloud_provider'], 'openai_compat')
+            self.assertNotIn('hermes', public_defaults['status_markdown'].lower())
+
+    def test_gui_ui_pipeline_handles_blank_optional_fields_and_preserves_nous_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / 'book-parsed'
+            folder.mkdir()
+            pdf = root / 'book.pdf'
+            pdf.write_bytes(b'%PDF-1.4\n')
+
+            with patch.object(gui, 'run_pipeline', return_value=iter([('ok\n[exit] 0\n', None, None, None)])) as runner:
+                states = list(gui.run_ui_pipeline(
+                    None, str(pdf), '', '', 'offline', 'openai_compat',
+                    '', '', '', True, '', 'qwen2.5vl:7b',
+                    str(folder), '', False, True, True, 3, 3, 'high', '', '', '', '',
+                    config_path=root / 'missing.json',
+                ))
+            self.assertTrue(states[-1][0].startswith('✅'))
+            self.assertEqual(runner.call_args.args[5], 'offline')
+            self.assertIsNone(runner.call_args.args[6])
+
+            # Starting in cloud mode with nous selected initializes missing config without URL/API key.
+            fresh_nous = root / 'fresh-nous.json'
+            with patch.object(gui, 'run_pipeline', return_value=iter([('ok\n[exit] 0\n', None, None, None)])) as runner:
+                list(gui.run_ui_pipeline(
+                    None, str(pdf), '', '', 'cloud', 'nous',
+                    '', '', 'openai/gpt-6.2-sol', True, 'openai/gpt-6-luna', 'qwen2.5vl:7b',
+                    str(folder), '', False, True, True, 3, 3, 'high', '', '', '', '',
+                    config_path=fresh_nous,
+                ))
+            self.assertTrue(fresh_nous.is_file())
+            self.assertEqual(json.loads(fresh_nous.read_text(encoding='utf-8'))['provider'], 'nous')
+            self.assertEqual(runner.call_args.args[5], 'nous')
+
+            # Existing custom nous config is preserved untouched.
+            nous_cfg = root / 'review_config.local.json'
+            original = {
+                'provider': 'nous',
+                'global_toc': True,
+                'external': {'enabled': True, 'model': 'openai/gpt-6.2-sol', 'max_workers': 3,
+                             'max_calls': 80, 'output_token_budget': 200000, 'per_call_output_tokens': 2048},
+                'text_screen': {'enabled': True, 'provider': 'nous', 'model': 'openai/gpt-6-luna'},
+            }
+            nous_cfg.write_text(json.dumps(original), encoding='utf-8')
+            with patch.object(gui, 'run_pipeline', return_value=iter([('ok\n[exit] 0\n', None, None, None)])) as runner:
+                list(gui.run_ui_pipeline(
+                    None, str(pdf), '', '', 'cloud', 'nous',
+                    '', '', 'openai/gpt-6.2-sol', True, 'openai/gpt-6-luna', 'qwen2.5vl:7b',
+                    str(folder), '', False, True, True, 3, 3, 'high', '', '', '', '',
+                    config_path=nous_cfg,
+                ))
+            self.assertEqual(runner.call_args.args[5], 'nous')
+            self.assertEqual(runner.call_args.kwargs['review_config'], str(nous_cfg))
+            self.assertEqual(json.loads(nous_cfg.read_text(encoding='utf-8')), original)
+
+    def test_gui_summary_splits_ingest_and_review_elapsed_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp) / 'job.json'
+            job.write_text(json.dumps({
+                'status': 'complete',
+                'elapsed_seconds': 412.4,
+                'pending_review': [],
+                'costs': {'ingest_elapsed_seconds': 313.5, 'model_calls': 244, 'known_tokens': 322407},
+            }), encoding='utf-8')
+            summary = gui._format_ui_summary('[exit] 0\n', None, None, str(job))
+            self.assertIn('总耗时 412.4 秒（其中 PDF 解析 313.5 秒，整理与模型复核 98.9 秒）', summary)
+
+    def test_gui_budget_placeholders_show_concrete_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(
+                gui._budget_placeholders('offline'),
+                ('离线模式无需设置', '离线模式无需设置', '离线模式无需设置'),
+            )
+            self.assertEqual(
+                gui._budget_placeholders('ollama'),
+                ('留空默认 64', '留空默认 131072', '留空默认 2048'),
+            )
+            missing = root / 'missing.json'
+            self.assertEqual(
+                gui._budget_placeholders('cloud', 'openai_compat', config_path=missing),
+                ('留空默认 120', '留空默认 200000', '留空默认 2048'),
+            )
+            custom = root / 'custom.json'
+            gui.save_cloud_config(
+                'https://api.openai.com/v1', 'sk-test-1234', 'gpt-4o',
+                max_calls=80, output_token_budget=245760, per_call_output_tokens=3072,
+                config_path=custom,
+            )
+            self.assertEqual(
+                gui._budget_placeholders('cloud', 'openai_compat', config_path=custom),
+                ('留空默认 80', '留空默认 245760', '留空默认 3072'),
+            )
+
 
 if __name__ == '__main__':
     unittest.main()

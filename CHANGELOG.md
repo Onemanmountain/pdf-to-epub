@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.6] — 面向公开用户的 Gradio 图形界面重构（2026-12-02）
+
+- **首页极简三步流与结果优先**：重构 `gui.py` 为“选择或拖拽 PDF（可选手填路径避免复制大文件） -> 选择整理模式 -> 开始转换并直接下载 EPUB / Markdown / 转换报告”，默认折叠“高级选项”与控制台详细日志；转换摘要自动将总耗时拆分为本地 MinerU 解析耗时与整理/模型复核耗时。
+- **消除内部代号与 Gradio 6 默认归零缺陷**：将原 `gr.Number(value=None)`（在 Gradio 6 中会渲染为 `0` 并导致参数校验失败）替换为滑块与可留空文本框；移除 `-v060`、`v050`、`complete_with_review_pending`、`review_config.json` 等前公开期工程术语。
+- **界面直配云端大模型与本机通道切换**：支持直接在界面填写标准 OpenAI 兼容接口的地址、密钥、视觉模型与错字筛查模型并保存至本机私有配置（密钥仅隐藏保留，不回显明文）；检测到本机存在 Hermes 环境时可按需切换至“本机 Hermes 认证通道”，自动隐藏地址与密钥输入框并允许直接保存模型设置。
+- **安装与测试覆盖**：新增 `requirements-gui.txt`，更新 `README.md` 图形界面启动说明，并补充云端配置读写、Hermes 可见性控制、空白高级字段及耗时拆解单元测试。
+
 ## [0.6.5] — 云端强模型协同、版面结构重构与全书文本异常筛查（2026-12-02）
 
 - **统一 OpenAI 兼容客户端与传输加固**：新增 `engine/v060/cloud_client.py`（支持标准 `openai_compat` 及本地开发期 `nous` 连接池复用），`engine/nous_bridge.py` 与 `engine/nous_vision.py` 增加常驻长连接子进程池及 `User-Agent` 对齐、`HTTP 429` `Retry-After`（秒数与 HTTP 日期）解析、指数退避与多并发共享冷却窗口；同步支持本机 `OllamaTextClient` 与纯离线模式。
