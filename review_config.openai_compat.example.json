@@ -1,0 +1,30 @@
+{
+  "provider": "openai_compat",
+  "global_toc": true,
+  "openai_compat": {
+    "enabled": true,
+    "base_url": "https://api.openai.com/v1",
+    "api_key_env": "OPENAI_API_KEY",
+    "model": "gpt-4o",
+    "text_model": "gpt-4o",
+    "reasoning_effort": "low",
+    "image_max_edge": 1600,
+    "timeout": 180,
+    "use_compact_protocol": true,
+    "max_workers": 3,
+    "max_calls": 80,
+    "per_call_output_tokens": 3072,
+    "output_token_budget": 245760,
+    "input_token_estimate_budget": null
+  },
+  "text_screen": {
+    "enabled": true,
+    "provider": "openai_compat",
+    "model": "gpt-4o-mini",
+    "reasoning_effort": "none",
+    "min_confidence": "high",
+    "max_candidates": 200,
+    "chunk_chars": 3000,
+    "max_workers": 3
+  }
+}

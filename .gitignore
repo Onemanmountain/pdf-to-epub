@@ -25,3 +25,7 @@ extracted/
 verify_report*.json
 mineru_*/
 runs/
+
+# Hermes 子代理任务与隔离工作树
+.hermes-tasks/
+.hermes-worktrees/

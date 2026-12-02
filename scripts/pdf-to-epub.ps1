@@ -1,16 +1,16 @@
 ﻿<#
 .SYNOPSIS
-  pdf-to-epub v0.6.4：MinerU 初稿、本地规则、本地 Qwen 定向复核。
+  pdf-to-epub v0.6.5：MinerU 初稿、本地规则、定向视觉复核与可选云端文本筛查。
 .DESCRIPTION
   统一入口 engine 的薄启动器，默认按 review_config.json 使用本地 Ollama；EngineVersion=v050 可回退。
-  不自动启动服务或下载模型；外部复核须手动启用配置文件。已有解析可复用；仅 PDF 时先
+  不自动启动服务或下载模型；外部复核（openai_compat 或 nous）须手动启用配置文件。已有解析可复用；仅 PDF 时先
   运行本地 MinerU，其运行耗时/显存另计。输出可能仍有 review pending。
 .PARAMETER InputFolder
   已有 MinerU 解析目录，包含 markdown.md、middle_json.json 与图片资源。
 .PARAMETER Pdf
   原始 PDF；新书解析时必填，复用解析时可补充原图路径。
 .PARAMETER Review
-  留空按配置（默认 ollama）；offline 跳过模型。nous 还必须在配置文件中手动启用。
+  留空按配置（默认 ollama）；offline 跳过模型。openai_compat / nous 还必须在配置文件中手动启用。
 .PARAMETER MaxCalls
   外部请求次数上限；已记录的失败/中断尝试也占用预算。
 .PARAMETER OutputTokenBudget
@@ -36,7 +36,7 @@ param(
   [string]$Title,
   [string]$Author = '',
   [ValidateSet('v060', 'v050')][string]$EngineVersion = 'v060',
-  [ValidateSet('', 'offline', 'ollama', 'nous')][string]$Review = '',
+  [ValidateSet('', 'offline', 'ollama', 'nous', 'openai_compat')][string]$Review = '',
   [string]$ReviewConfig,
   [string]$Model = '',
   [string]$HermesRoot,
@@ -50,6 +50,15 @@ param(
   [string[]]$ReviewTask = @(),
   [ValidateRange(1, 2147483647)][int[]]$ReviewPage = @(),
   [ValidateRange(1, 2147483647)][int[]]$ReviewBoundary = @(),
+  [switch]$TextScreen,
+  [switch]$NoTextScreen,
+  [ValidateSet('', 'nous', 'openai_compat', 'ollama')][string]$ScreenProvider = '',
+  [string]$ScreenModel = '',
+  [ValidateRange(0, 1000)][int]$ScreenMaxCandidates = 200,
+  [ValidateSet('', 'high', 'medium')][string]$ScreenMinConfidence = '',
+  [ValidateRange(1, 8)][int]$MaxWorkers = 3,
+  [switch]$NoGlobalToc,
+  [switch]$NoPunctuationNormalize,
   [switch]$MarkdownOnly,
   [string]$ManualDecisions,
   [string]$EngineDir = '',
@@ -69,6 +78,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $EngineDir "engine\$EngineVersion\__
 }
 if ($EngineVersion -eq 'v050' -and -not $Review) { $Review = 'offline' }
 if ($EngineVersion -eq 'v050' -and $Review -ne 'offline') { throw 'v050 兼容入口请使用 -Review offline。' }
+if ($TextScreen -and $NoTextScreen) { throw '-TextScreen 与 -NoTextScreen 不能同时指定。' }
 $configPath = if ($ReviewConfig) { (Resolve-Path -LiteralPath $ReviewConfig).Path } else { Join-Path $EngineDir 'review_config.json' }
 if ($Review -ne 'offline') {
   $reviewSettings = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -77,10 +87,16 @@ if ($Review -ne 'offline') {
       $reviewSettings.external.max_calls -le 0 -or $reviewSettings.external.output_token_budget -le 0)) {
     throw '外部复核未启用：请手动在 review_config.json 设置 provider=nous、external.enabled=true 和正数外部预算。'
   }
-  if ($selectedReview -eq 'nous') {
+  if ($selectedReview -eq 'openai_compat' -and ($reviewSettings.provider -ne 'openai_compat' -or $null -eq $reviewSettings.openai_compat -or
+      ($reviewSettings.openai_compat.PSObject.Properties.Name -contains 'enabled' -and $reviewSettings.openai_compat.enabled -ne $true) -or
+      $reviewSettings.openai_compat.max_calls -le 0 -or $reviewSettings.openai_compat.output_token_budget -le 0)) {
+    throw 'OpenAI 兼容复核未启用：请手动在配置文件中设置 provider=openai_compat、有效 openai_compat 节与正数预算。'
+  }
+  if ($selectedReview -in @('nous', 'openai_compat')) {
+    $sectionName = if ($selectedReview -eq 'nous') { 'external' } else { 'openai_compat' }
     foreach ($budgetPair in @(@('MaxCalls', 'max_calls'), @('OutputTokenBudget', 'output_token_budget'), @('PerCallOutputTokens', 'per_call_output_tokens'))) {
-      if ($PSBoundParameters.ContainsKey($budgetPair[0]) -and $PSBoundParameters[$budgetPair[0]] -gt $reviewSettings.external.($budgetPair[1])) {
-        throw "$($budgetPair[0]) 超过配置文件中的外部预算；请先手动修改 review_config.json 授权。"
+      if ($PSBoundParameters.ContainsKey($budgetPair[0]) -and $PSBoundParameters[$budgetPair[0]] -gt $reviewSettings.$sectionName.($budgetPair[1])) {
+        throw "$($budgetPair[0]) 超过配置文件中的外部预算；请先手动修改配置文件授权。"
       }
     }
   }
@@ -130,6 +146,17 @@ $argvList = @('-m', 'engine', '--engine', $EngineVersion, '--title', $Title, '--
               '--sample-pages', "$SamplePages", '--seed', "$Seed")
 if ($Review) { $argvList += @('--review', $Review) }
 if ($ReviewConfig -and $EngineVersion -eq 'v060') { $argvList += @('--review-config', $configPath) }
+if ($EngineVersion -eq 'v060') {
+  if ($TextScreen) { $argvList += '--text-screen' }
+  if ($NoTextScreen) { $argvList += '--no-text-screen' }
+  if ($ScreenProvider) { $argvList += @('--screen-provider', $ScreenProvider) }
+  if ($ScreenModel.Trim()) { $argvList += @('--screen-model', $ScreenModel) }
+  if ($PSBoundParameters.ContainsKey('ScreenMaxCandidates')) { $argvList += @('--screen-max-candidates', "$ScreenMaxCandidates") }
+  if ($ScreenMinConfidence) { $argvList += @('--screen-min-confidence', $ScreenMinConfidence) }
+  if ($PSBoundParameters.ContainsKey('MaxWorkers')) { $argvList += @('--max-workers', "$MaxWorkers") }
+  if ($NoGlobalToc) { $argvList += '--no-global-toc' }
+  if ($NoPunctuationNormalize) { $argvList += '--no-punctuation-normalize' }
+}
 if ($InputFolder) { $argvList += @('--input', $InputFolder) }
 if ($Pdf) { $argvList += @('--pdf', $Pdf) }
 if ($Author) { $argvList += @('--author', $Author) }
