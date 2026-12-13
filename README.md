@@ -1,6 +1,6 @@
 # pdf-to-epub
 
-将扫描版中文 PDF（Portable Document Format，便携式文档格式）转换为结构清晰、适合电子墨水屏与移动端阅读的重排 Markdown 与 EPUB（Electronic Publication，电子出版物）。**当前日常统一入口为 `python -m engine`（v0.6.6）**，命令行、Gradio 图形界面（`gui.py`）与 PowerShell 启动器（`scripts\pdf-to-epub.ps1`）共用同一执行引擎。
+将扫描版中文 PDF（Portable Document Format，便携式文档格式）转换为结构清晰、适合电子墨水屏与移动端阅读的重排 Markdown 与 EPUB（Electronic Publication，电子出版物）。**当前日常统一入口为 `python -m engine`（v0.6.7）**，命令行、Gradio 图形界面（`gui.py`）与 PowerShell 启动器（`scripts\pdf-to-epub.ps1`）共用同一执行引擎。
 
 系统以“MinerU 初稿 + 确定性版面整理 + 视觉大模型原图核验”为主线，支持**本机 Ollama 零费用后端**与**标准 OpenAI 兼容接口（`openai_compat`）**两种平级后端；所有正文文字修订均须对照原 PDF 图像确认，纯文本大模型仅用于全书目录规划与异常定位筛查，不凭语义猜测直接修改正文文字。
 

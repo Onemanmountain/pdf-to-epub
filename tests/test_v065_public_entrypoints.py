@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -11,6 +12,8 @@ from unittest.mock import patch
 import gui
 from engine.v060.cloud_client import OpenAICompatClient
 from engine.v060.review_config import resolve_review
+from engine.v060.text_screen import screen_book_text, verify_screen_findings
+from tests.test_v060_entrypoints import fixture
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -268,6 +271,74 @@ class PublicEntrypointTests(unittest.TestCase):
                 gui._budget_placeholders('cloud', 'openai_compat', config_path=custom),
                 ('留空默认 80', '留空默认 245760', '留空默认 3072'),
             )
+
+    def test_cli_streams_stage_progress_to_stderr_keeping_stdout_pure_json(self):
+        with tempfile.TemporaryDirectory(prefix='stage-progress-') as tmp:
+            root = Path(tmp)
+            folder, _ = fixture(root)
+            outdir = root / 'out'
+            completed = subprocess.run(
+                [sys.executable, '-m', 'engine', '--input', str(folder), '--outdir', str(outdir),
+                 '--review', 'offline', '--sample-pages', '0', '--markdown-only'],
+                cwd=REPO,
+                capture_output=True,
+                encoding='utf-8',
+                timeout=60,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            summary = json.loads(completed.stdout.strip())
+            self.assertEqual(summary['schema'], 'pdf_to_epub_result_v1')
+            self.assertEqual(summary['version'], '0.6.7')
+            self.assertNotIn('[stage]', completed.stdout)
+            self.assertIn('[stage] 确定性版面整理', completed.stderr)
+            self.assertIn('[stage] 正在导出 Markdown', completed.stderr)
+            self.assertIn('[stage] 导出与校验完成', completed.stderr)
+
+    def test_gui_summary_surfaces_latest_stage_while_running(self):
+        running_log = '$ python -m engine\n[stage] 确定性版面整理（共 198 页）...\n[stage] 视觉版面复核进度：25/89（新增请求 25 次）\n'
+        banner = gui._format_ui_summary(running_log, None, None, None)
+        self.assertEqual(banner, '⏳ **正在处理中**：视觉版面复核进度：25/89（新增请求 25 次）')
+
+    def test_text_screen_and_verify_invoke_progress_callbacks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder, _ = fixture(root)
+            doc = {'page_count': 1, 'pdf': str(folder / 'book.pdf')}
+            prepared = {
+                'blocks': [
+                    {'source_id': 's1', 'page': 0, 'order': 0, 'role': 'heading', 'text': '第一章', 'bbox': [0.1, 0.1, 0.4, 0.15]},
+                    {'source_id': 's2', 'page': 0, 'order': 1, 'role': 'body', 'text': '这是一段出现错别字测试的完整句子，后面还有足够多的文字用于上下文锚定定位。', 'bbox': [0.1, 0.2, 0.9, 0.35]},
+                ]
+            }
+            screen_events, verify_events = [], []
+            screen_res = screen_book_text(
+                doc, prepared,
+                lambda prompt, **kw: '{"findings":[{"id":0,"quote":"错别字测试","category":"typo","reason":"错字","confidence":"high"}]}',
+                max_workers=1,
+                progress=lambda kind, done, total: screen_events.append((kind, done, total)),
+            )
+            self.assertEqual(screen_events, [('start', 0, 1), ('chunk', 1, 1)])
+            self.assertEqual(len(screen_res['findings']), 1)
+
+            def fake_vision(prompt, images, **kw):
+                return '{"action":"keep","old":"","new":"","reason":"原图无误"}'
+
+            # Bypass PDF rasterization cleanly by letting fixture PDF have 1 page or verify start event runs on empty/invalid PDF safely
+            import pymupdf
+            pdf_path = root / 'sample.pdf'
+            d = pymupdf.open()
+            page = d.new_page()
+            page.insert_text((72, 144), 'test line')
+            d.save(str(pdf_path))
+            d.close()
+            doc['pdf'] = str(pdf_path)
+
+            verify_screen_findings(
+                doc, prepared, screen_res['findings'], fake_vision,
+                max_workers=1, confirm_edits=False,
+                progress=lambda kind, done, total: verify_events.append((kind, done, total)),
+            )
+            self.assertEqual(verify_events, [('start', 0, 1), ('crop', 1, 1)])
 
 
 if __name__ == '__main__':

@@ -4,6 +4,7 @@ from contextlib import ExitStack
 from functools import partial
 import json
 from pathlib import Path
+import sys
 import time
 from engine.v050.document import ingest, digest, save_json
 from .runner import run
@@ -220,6 +221,8 @@ def _execute(args, settings, max_workers, parser, stack):
         save_json(receipt_path, parse_record)
         started = time.monotonic()
         try:
+            sys.stderr.write("[stage] 正在复用已有 MinerU 解析缓存...\n" if cached else "[stage] 正在调用本地 MinerU 解析 PDF...\n")
+            sys.stderr.flush()
             folder = ingest(args.pdf, destination)
             parse_record.update(status="complete", input_folder=str(folder), parse_receipt=str(destination / "parse-receipt.json"),
                                 new_ocr_calls=0 if cached else 1)

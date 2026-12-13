@@ -184,7 +184,7 @@ def _stratified_cap(items, limit):
 
 
 def screen_book_text(document, prepared, screen_callback, *, max_workers=3, max_candidates=200,
-                     min_confidence='high', chunk_chars=3000, max_output_tokens=1536):
+                     min_confidence='high', chunk_chars=3000, max_output_tokens=1536, progress=None):
     """Accept a chat_text-compatible callback; the result contains no edits."""
     for name, value in (('max_workers', max_workers), ('max_output_tokens', max_output_tokens)):
         _positive(value, name)
@@ -198,6 +198,9 @@ def screen_book_text(document, prepared, screen_callback, *, max_workers=3, max_
         raise ValueError('min_confidence must be high or medium')
     started = time.monotonic()
     chunks = build_screen_chunks(document, prepared, chunk_chars=chunk_chars)
+    if progress is not None:
+        progress('start', 0, len(chunks))
+    last_progress = time.monotonic()
     source_order = {b['source_id']: i for i, b in enumerate(_reading_order(prepared))}
     selected, errors, usage, models, raw_count, receipts = {}, [], _empty_usage(), [], 0, []
 
@@ -219,6 +222,12 @@ def screen_book_text(document, prepared, screen_callback, *, max_workers=3, max_
         rows = chunks[index]['blocks']
         chapter = chunks[index]['chapter_title']
         receipts.append(dict(chunk=index, source_ids=[row['source_id'] for row in rows], **receipt))
+        if progress is not None:
+            done = index + 1
+            now = time.monotonic()
+            if done == len(chunks) or done % 10 == 0 or now - last_progress >= 5.0:
+                last_progress = now
+                progress('chunk', done, len(chunks))
         if isinstance(response, dict) and isinstance(response.get('model'), str):
             models.append(response['model'])
         if receipt['failure']:
@@ -325,7 +334,7 @@ def _blind_match(text, edit, literal):
 
 
 def verify_screen_findings(document, prepared, findings, vision_callback, *, max_workers=3,
-                           image_max_edge=1200, max_output_tokens=1024, confirm_edits=False):
+                           image_max_edge=1200, max_output_tokens=1024, confirm_edits=False, progress=None):
     """Render serially (PyMuPDF is not thread-safe), send crops concurrently, apply once."""
     import pymupdf
 
@@ -423,9 +432,17 @@ def verify_screen_findings(document, prepared, findings, vision_callback, *, max
                 return None
         return result, edit
 
-    for proposal in _parallel(call, jobs, max_workers):
+    if progress is not None:
+        progress('start', 0, len(jobs))
+    last_progress = time.monotonic()
+    for done, proposal in enumerate(_parallel(call, jobs, max_workers), 1):
         if proposal:
             proposals[proposal[0]['source_id']].append(proposal)
+        if progress is not None:
+            now = time.monotonic()
+            if done == len(jobs) or done % 5 == 0 or now - last_progress >= 5.0:
+                last_progress = now
+                progress('crop', done, len(jobs))
     for block in _reading_order({'blocks': blocks}):
         sid = block['source_id']
         accepted, last_end = [], -1

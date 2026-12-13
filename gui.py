@@ -508,6 +508,9 @@ def _format_ui_summary(log, epub, markdown, report):
     if '[result] status=failed' in log or ('[exit] ' in log and '[exit] 0' not in log):
         return '❌ **转换未成功**，请展开下方“运行详细日志”查看具体报错信息。'
     if '[exit] 0' not in log:
+        for line in reversed(log.splitlines()):
+            if line.startswith('[stage] '):
+                return f'⏳ **正在处理中**：{line[8:].strip()}'
         return '⏳ **正在处理中**，请稍候…（首次解析 PDF 或调用大模型时可能需要数十秒至数分钟）'
 
     receipt = _read_json_dict(report) if report else None

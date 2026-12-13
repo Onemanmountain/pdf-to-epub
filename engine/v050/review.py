@@ -522,7 +522,7 @@ def run_review(document, prepared, outdir, *, callback=None, model="offline", ma
                max_output_tokens=0, max_input_tokens=None, per_call_output_tokens=2048,
                sample_pages=3, seed=0, manual_decisions=None, image_loader=None, task_ids=None,
                review_pages=(), review_boundaries=(), protocol=None, preserve_attempt_receipts=False, local_queue=False,
-               defer_contents=False, max_workers=1):
+               defer_contents=False, max_workers=1, progress=None):
     """Review bounded units. Completed or uncertain paid units replay without calls.
 
     Manual input is ``{task_id: {reviewer, evidence, response}}``; it is visibly
@@ -561,7 +561,8 @@ def run_review(document, prepared, outdir, *, callback=None, model="offline", ma
                     manual_decisions=manual_decisions or {}, image_loader=image_loader or render_images,
                     task_ids=task_ids, review_pages=review_pages, review_boundaries=review_boundaries,
                     protocol=protocol, preserve_attempt_receipts=preserve_attempt_receipts,
-                    local_queue=local_queue, defer_contents=defer_contents, max_workers=max_workers)
+                    local_queue=local_queue, defer_contents=defer_contents, max_workers=max_workers,
+                    progress=progress)
 
 
 def _invoke_review(callback, retry_call, attempt, path, before_retry):
@@ -640,6 +641,10 @@ def _run(document, prepared, folder, **options):
     workers = options['max_workers'] if callback is not None and not preserve_attempts else 1
     backend_unavailable = False
     consecutive_failures = 0
+    progress = options.get('progress')
+    completed_tasks = 0
+    total_tasks = len(tasks)
+    last_progress = time.monotonic()
     backend_limit = ('backend_unavailable',
                      'An earlier transport/model-server failure stopped new requests in this invocation; no fallback or retry.')
 
@@ -853,7 +858,7 @@ def _run(document, prepared, folder, **options):
         _invoke_review(callback, retry_call, attempt, path, before_retry)
 
     def drain(batch, pool):
-        nonlocal backend_unavailable, consecutive_failures
+        nonlocal backend_unavailable, consecutive_failures, completed_tasks, last_progress
         # Reserve in plan order before starting workers; that fixes attempt
         # numbers and avoids races between initial requests and retry charges.
         ready = []
@@ -892,6 +897,12 @@ def _run(document, prepared, folder, **options):
                 except StopIteration:
                     pass
             pending.extend(notes)
+            completed_tasks += 1
+            if progress is not None:
+                now = time.monotonic()
+                if completed_tasks == total_tasks or completed_tasks % 5 == 0 or now - last_progress >= 5.0:
+                    last_progress = now
+                    progress(completed_tasks, total_tasks, len(attempts) - initial_calls)
 
     batch, occupied = [], set()
     request_count = request_estimate = 0

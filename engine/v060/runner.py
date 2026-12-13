@@ -34,6 +34,15 @@ from .text_screen import screen_book_text, verify_screen_findings
 TOC_OUTPUT_TOKENS = 8192
 
 
+def _emit_stage(message):
+    """Stream human-readable stage progress to stderr without polluting stdout JSON."""
+    try:
+        sys.stderr.write(f"[stage] {message}\n")
+        sys.stderr.flush()
+    except OSError:
+        pass
+
+
 def _file_digest(path):
     with Path(path).open('rb') as stream:
         return hashlib.file_digest(stream,'sha256').hexdigest()
@@ -396,6 +405,7 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
                                        final_plan=str(artifacts / "final-plan.json"), review_result=str(artifacts / "review-result.json"))
             save_json(receipt, report)
             save_json(artifacts / "job.json", report)
+            _emit_stage(f"确定性版面整理（共 {document['page_count']} 页）...")
             stage = time.monotonic()
             automatic = record_loops(prepare(document, selected))
             local_elapsed = time.monotonic() - stage
@@ -408,9 +418,14 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
                 elif resume_implementation_update:
                     raise ValueError("implementation update requires the saved global TOC plan")
                 else:
+                    _emit_stage("全书目录层级全局规划中...")
                     toc_result = plan_book_toc(document, automatic, toc_callback, title=title, author=author,
                                                max_output_tokens=TOC_OUTPUT_TOKENS)
                     new_toc_call = int(toc_result["report"]["status"] != "skipped_no_candidates")
+                    _emit_stage(
+                        f"全书目录层级规划完成（{toc_result['report'].get('elapsed_seconds', 0):.1f}s，"
+                        f"状态={toc_result['report'].get('status', 'unknown')}）"
+                    )
                 toc_stage = toc_result["report"]
                 report["stages"]["global_toc"] = toc_stage
                 save_json(toc_path, toc_result)
@@ -477,6 +492,11 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
                 selected_tasks = (selected_tasks if selected_tasks is not None else {t["task_id"] for t in current_tasks
                     if full_queue or t.get("severity") != "low"} | requested_ids | current_manual_ids) - eligible
             runtime = RuntimeProtocol(document, out / "review", layout_receipt) if runtime_review else None
+            active_review = callback is not None and not resume_implementation_update
+            def _review_progress(done, total, new_calls):
+                _emit_stage(f"视觉版面复核进度：{done}/{total}（新增请求 {new_calls} 次）")
+            if active_review:
+                _emit_stage(f"视觉版面复核中（候选任务 {len(current_tasks)} 项，模型={model}）...")
             reviewed = run_review(document, automatic, out / "review", model=model,
                                   callback=None if resume_implementation_update else callback,
                                   max_calls=max_calls, max_output_tokens=max_output_tokens, max_input_tokens=max_input_tokens,
@@ -484,7 +504,8 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
                                   manual_decisions=manual_decisions, task_ids=selected_tasks, image_loader=image_loader,
                                   review_pages=review_pages, review_boundaries=review_boundaries, protocol=runtime,
                                   preserve_attempt_receipts=resume_implementation_update, local_queue=full_queue,
-                                  defer_contents=defer_contents, max_workers=max_workers)
+                                  defer_contents=defer_contents, max_workers=max_workers,
+                                  progress=_review_progress if active_review else None)
             reviewed["pending"] = [item for item in reviewed["pending"] if item.get("task_id") not in eligible]
             reviewed["stats"]["pending_units"] = len(reviewed["pending"])
             reviewed["legacy_confirmed_task_ids"] = sorted(eligible)
@@ -503,6 +524,11 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
                 reviewed["source_layout"] = layout_receipt
             save_json(artifacts / "review-result.json", reviewed)
             report["stages"]["review"] = dict(elapsed_seconds=time.monotonic() - stage, **reviewed["stats"])
+            if active_review:
+                _emit_stage(
+                    f"视觉版面复核完成（{report['stages']['review']['elapsed_seconds']:.1f}s，"
+                    f"新增请求 {reviewed['stats'].get('new_calls', 0)} 次）"
+                )
             prepared = automatic
             if reviewed["operations"] or runtime_summary["layout_sources"] or runtime_summary["added_sources"]:
                 prepared = _after_review(document, selected, reviewed, layout_receipt, base_structure_overrides=toc_overrides)
@@ -528,13 +554,17 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
                     follow_tasks = plan_tasks(document, follow_plan, 0, seed, include_low=True)
                     follow_ids = {t['task_id'] for t in follow_tasks}
                     unavailable = any(p['status'] == 'backend_unavailable' for p in reviewed['pending'])
+                    follow_active = callback is not None and not resume_implementation_update and not unavailable
+                    if follow_active:
+                        _emit_stage(f"二次复核版面变动（{len(follow_ids)} 项）...")
                     follow = run_review(document, follow_plan, out / 'review', model=model,
                         callback=None if resume_implementation_update or unavailable else callback,
                         max_calls=max_calls, max_output_tokens=max_output_tokens, max_input_tokens=max_input_tokens,
                         per_call_output_tokens=per_call_output_tokens, sample_pages=0, seed=seed,
                         task_ids=follow_ids, image_loader=image_loader, local_queue=True,
                         protocol=RuntimeProtocol(document, out / "review", layout_receipt),
-                        preserve_attempt_receipts=resume_implementation_update, max_workers=max_workers)
+                        preserve_attempt_receipts=resume_implementation_update, max_workers=max_workers,
+                        progress=_review_progress if follow_active else None)
                     for field in ('tasks','decisions','pending','operations','expansion_proposals'):
                         reviewed[field].extend(x for x in follow[field] if x['task_id'] in follow_ids)
                     reviewed['blocks'] = follow['blocks']
@@ -557,7 +587,12 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
                 prepared['embedded_folios']={f['source_id']:f for f in inventory.get('embedded_folios',[])}
             if use_screen:
                 stage = time.monotonic()
-                screen = screen_book_text(document, prepared, screen_callback, **{key: screen_config[key] for key in (
+                def _screen_progress(kind, done, total):
+                    if kind == 'start':
+                        _emit_stage(f"全书文本异常筛查中（共 {total} 块）...")
+                    else:
+                        _emit_stage(f"全书文本异常筛查进度：{done}/{total} 块")
+                screen = screen_book_text(document, prepared, screen_callback, progress=_screen_progress, **{key: screen_config[key] for key in (
                     'max_workers', 'max_candidates', 'min_confidence', 'chunk_chars')})
                 screen_ledger['text_screen'] = (screen['report'], screen_config.get('provider'))
                 screen_path = artifacts / 'text-screen.json'
@@ -565,8 +600,18 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
                 save_json(screen_path, screen_artifact)
                 report['artifacts']['text_screen'] = str(screen_path)
                 screen_stage = report['stages']['text_screen'] = dict(screen=screen['report'])
+                _emit_stage(
+                    f"全书文本异常筛查完成（{screen['report'].get('elapsed_seconds', 0):.1f}s，"
+                    f"检出 {len(screen['findings'])} 条待原图核验）"
+                )
+                def _verify_progress(kind, done, total):
+                    if kind == 'start' and total > 0:
+                        _emit_stage(f"原图微裁片盲读双核验中（共 {total} 项）...")
+                    elif kind == 'crop':
+                        _emit_stage(f"原图微裁片核验进度：{done}/{total}")
                 verified = verify_screen_findings(document, prepared, screen['findings'], screen_vision_callback,
-                    max_workers=max_workers, image_max_edge=screen_config['image_max_edge'], confirm_edits=True)
+                    max_workers=max_workers, image_max_edge=screen_config['image_max_edge'], confirm_edits=True,
+                    progress=_verify_progress)
                 screen_ledger['text_screen_vision'] = (verified['report'], transport.get('provider'))
                 operations = verified['operations']
                 updated = {op['source_id'] for op in operations}
@@ -578,11 +623,17 @@ def run(folder, outdir, *, title, author="", pdf=None, passes=(), contract,
                 screen_artifact.update(vision={key: verified[key] for key in ('results', 'report', 'operations')})
                 save_json(screen_path, screen_artifact)
                 screen_stage.update(vision=verified['report'], elapsed_seconds=time.monotonic() - stage)
+                _emit_stage(
+                    f"原图微裁片核验完成（{verified['report'].get('elapsed_seconds', 0):.1f}s，"
+                    f"确认修改 {len(operations)} 处）"
+                )
             save_json(artifacts / "final-plan.json", prepared)
+            _emit_stage("正在导出 Markdown 与封装 EPUB..." if make_epub else "正在导出 Markdown...")
             stage = time.monotonic()
             output = export_book(document, prepared, artifacts / "output", title=title, author=author, make_epub=make_epub,
                                  normalize_punctuation=normalize_punctuation)
             report["stages"]["export"] = dict(elapsed_seconds=time.monotonic() - stage)
+            _emit_stage(f"导出与校验完成（{report['stages']['export']['elapsed_seconds']:.1f}s）")
             # Detect input, actual implementation/dependency or contract changes during a run.
             if load_document(folder, pdf)["input_digest"] != original["input_digest"]:
                 raise ValueError("original inputs changed during experiment")
