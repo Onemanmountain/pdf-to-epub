@@ -102,6 +102,14 @@ def remove_generated_frontmatter_heading(markdown_path,epub_path,title):
     starts_heading=(first.get('t')=='Header' and first['c'][0]==1 or
                     first.get('t')=='Div' and first['c'][1] and first['c'][1][0].get('t')=='Header')
     if starts_heading:return dict(removed=0,reason='writer does not inject an initial heading')
+    for block in blocks:
+        kind=block.get('t')
+        if kind=='Header':
+            if block['c'][0]==1:break
+            raise ValueError('frontmatter contains a subheading before the first level-1 heading; normalize heading levels before packaging')
+        if kind=='Div' and block['c'][1] and block['c'][1][0].get('t')=='Header':
+            if block['c'][1][0]['c'][0]==1:break
+            raise ValueError('frontmatter contains a subheading before the first level-1 heading; normalize heading levels before packaging')
     def local(e):return e.tag.rsplit('}',1)[-1]
     with zipfile.ZipFile(epub_path) as archive:
         infos=archive.infolist();files={i.filename:archive.read(i.filename) for i in infos}

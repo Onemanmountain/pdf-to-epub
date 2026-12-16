@@ -203,11 +203,37 @@ class TocPlanningTests(unittest.TestCase):
         self.assertEqual(len(result["report"]["rejected_changes"]), 2)
 
     def test_subtitle_parent_must_remain_a_heading_and_can_be_null(self):
+        # When the parent heading is demoted to body in the same plan, its subtitle
+        # is also demoted to body without dangling subtitle_of instead of remaining a heading.
         demotion = dict(demote_to_body=[self.action("title-one")],
                         demote_to_subtitle=[self.action("subtitle", parent_id=self.ids["title-one"])])
         result = apply_toc_plan(self.prepared, self.context, demotion)
-        self.assertNotIn("subtitle", result["overrides"])
-        self.assertEqual(result["report"]["status"], "partial")
+        self.assertEqual(result["overrides"]["title-one"], dict(role="body", level=None))
+        self.assertEqual(result["overrides"]["subtitle"], dict(role="body", level=None))
+        self.assertEqual(result["report"]["status"], "completed")
+        self.assertEqual(result["report"]["rejected_changes"], [])
+
+        # Parent demoted to toc (not body) or originally non-heading is still rejected.
+        toc_parent = dict(set_toc=[self.action("contents-one")],
+                          demote_to_subtitle=[self.action("subtitle", parent_id=self.ids["contents-one"])])
+        toc_res = apply_toc_plan(self.prepared, self.context, toc_parent)
+        self.assertNotIn("subtitle", toc_res["overrides"])
+        self.assertEqual(toc_res["report"]["status"], "partial")
+
+        chained = dict(demote_to_body=[self.action("title-one")],
+                       demote_to_subtitle=[self.action("subtitle", parent_id=self.ids["title-one"]),
+                                           self.action("inset", parent_id=self.ids["subtitle"])])
+        chain_res = apply_toc_plan(self.prepared, self.context, chained)
+        self.assertIn("subtitle", chain_res["overrides"])
+        self.assertNotIn("inset", chain_res["overrides"])
+        self.assertEqual(chain_res["report"]["status"], "partial")
+
+        body_sub = dict(demote_to_body=[self.action("title-one")],
+                        demote_to_subtitle=[self.action("centered", parent_id=self.ids["title-one"])])
+        body_sub_res = apply_toc_plan(self.prepared, self.context, body_sub)
+        self.assertNotIn("centered", body_sub_res["overrides"])
+        self.assertEqual(body_sub_res["report"]["status"], "completed")
+
         for parent in (True, -1, 20000, self.ids["centered"]):
             result = apply_toc_plan(self.prepared, self.context, dict(demote_to_subtitle=[self.action("subtitle", parent_id=parent)]))
             self.assertEqual(result["overrides"], {})

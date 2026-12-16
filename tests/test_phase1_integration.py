@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from engine.v050.document import digest, save_json
+from engine.v050.document import digest, load_document, save_json
 from engine.v060 import local_protocol, runner
 from engine.v060.__main__ import main
 from engine.v060.export import export_book, render_book
@@ -55,8 +55,13 @@ class Phase1IntegrationTests(unittest.TestCase):
     def test_real_toc_plan_survives_review_and_costs_are_not_double_counted_on_resume(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            folder, doc, _, _, contract = fixture(root)
-            heading = doc['blocks'][0]['source_id']
+            folder, _, _, _, contract = fixture(root)
+            middle_path = folder / 'extracted' / 'middle_json.json'
+            pages = json.loads(middle_path.read_text(encoding='utf-8'))
+            pages['pages'][0]['blocks'].insert(0, dict(type='paragraph_title', content='总纲', level=1, bbox=[.1, .02, .9, .08]))
+            middle_path.write_text(json.dumps(pages, ensure_ascii=False), encoding='utf-8')
+            doc = load_document(folder)
+            heading = next(b['source_id'] for b in doc['blocks'] if b['text'] == '章节')
             def plan(prompt, **kwargs):
                 self.assertEqual(kwargs, dict(max_output_tokens=8192, json_mode=True))
                 ctx = json.loads(prompt.split('\nBOOK=', 1)[1])
@@ -89,7 +94,7 @@ class Phase1IntegrationTests(unittest.TestCase):
             changed = runner._after_review(doc, (), dict(blocks=doc['blocks'], operations=[
                 dict(kind='review_structure', source_id=heading, field='level', new=1)]),
                 base_structure_overrides={heading: dict(role='heading', level=2)})
-            self.assertEqual(changed['blocks'][0]['level'], 1)
+            self.assertEqual(next(b['level'] for b in changed['blocks'] if b['source_id'] == heading), 1)
 
     def test_corrupt_review_ledger_does_not_mask_primary_error(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -142,21 +147,37 @@ class Phase1IntegrationTests(unittest.TestCase):
                 local_protocol.decode(invalid, inverse)
 
     def test_toc_demotion_preserves_independent_inset_title_evidence(self):
-        rows = [dict(source_id=sid, page=0, role=role, text=text, bbox=box, level=1 if role=='heading' else None)
-                for sid, role, text, box in (
+        rows = [dict(source_id=sid, page=0, order=idx, kind='paragraph_title' if role=='heading' else 'text',
+                     role=role, text=text, bbox=box, level=1 if role=='heading' else None)
+                for idx, (sid, role, text, box) in enumerate((
+                    ('parent', 'heading', '宣传页书名', [.2,.1,.8,.15]),
                     ('intro', 'body', '书中引用了《山间日记》，其中写道：', [.1,.3,.9,.4]),
                     ('title', 'heading', '山间日记（选段）', [.3,.43,.7,.46]),
-                    ('excerpt', 'body', '……引文内容……', [.1,.48,.9,.54]))]
-        plan = dict(demote_to_body=[dict(id=0, reason='引文题名，不是章节')])
-        context = dict(candidates=[0], source_ids={0:'title'}, dropped_candidate_count=0)
-        issue = dict(kind='embedded_heading', page=0, source_ids=['intro','title'], issue_id='test-inset')
-        result = apply_toc_plan(dict(blocks=rows, issues=[issue]), context, plan)
-        self.assertEqual(result['overrides']['title'], dict(role='inset_title', level=None))
-        self.assertEqual(result['resolved_issue_ids'], ['test-inset'])
-        self.assertIn('printed_heading_evidence', result['report']['changes'][0])
-        rows[2]['text'] = '普通段落，没有引文标记。'
-        result = apply_toc_plan(dict(blocks=rows, issues=[issue]), context, plan)
-        self.assertEqual(result['overrides']['title'], dict(role='body', level=None))
+                    ('excerpt', 'body', '……引文内容……', [.1,.48,.9,.54])))]
+        context = dict(candidates=[0, 1], source_ids={0: 'parent', 1: 'title'}, dropped_candidate_count=0)
+        issue = dict(kind='embedded_heading', page=0, source_ids=['intro', 'title'], issue_id='test-inset')
+        direct_plan = dict(demote_to_body=[dict(id=0, reason='非章节书名'), dict(id=1, reason='引文题名，不是章节')])
+        subtitle_plan = dict(demote_to_body=[dict(id=0, reason='非章节书名')],
+                             demote_to_subtitle=[dict(id=1, parent_id=0, reason='引文题名，不是章节')])
+        for name, plan in (('direct', direct_plan), ('parent_demoted_subtitle', subtitle_plan)):
+            with self.subTest(plan=name):
+                result = apply_toc_plan(dict(blocks=rows, issues=[issue]), context, plan)
+                self.assertEqual(result['report']['status'], 'completed')
+                self.assertEqual(result['overrides']['title'], dict(role='inset_title', level=None))
+                self.assertEqual(result['resolved_issue_ids'], ['test-inset'])
+                change = next(c for c in result['report']['changes'] if c['source_id'] == 'title')
+                self.assertIn('printed_heading_evidence', change)
+                doc = dict(blocks=[dict(r) for r in rows], input_digest='fixed', page_count=1,
+                           assets_root='.', input_hashes={'assets': {}})
+                replayed = prepare(doc, structure_overrides=result['overrides'])
+                md, nav, _ = render_book(doc, replayed)
+                self.assertIn('**山间日记（选段）**', md)
+                self.assertEqual(nav, [])
+        rows[3]['text'] = '普通段落，没有引文标记。'
+        for name, plan in (('direct_no_evidence', direct_plan), ('subtitle_no_evidence', subtitle_plan)):
+            with self.subTest(plan=name):
+                result = apply_toc_plan(dict(blocks=rows, issues=[issue]), context, plan)
+                self.assertEqual(result['overrides']['title'], dict(role='body', level=None))
 
     def test_short_comma_line_needs_strong_printed_indent_to_compress(self):
         geometry = dict(reference_lines=5, margin_left=.14, margin_right=.84, glyph_height=24,

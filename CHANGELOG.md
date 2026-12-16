@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.6.8] — 标题森林层级规范化、目录规划副标题联动降级与封装排障加固（2026-12-16）
+
+- **全书目录规划副标题联动降级与引文题名保护（`engine/v060/toc_planner.py`）**：当父候选标题（如封面、扉页或宣传页书名）在同次目录规划中被 `demote_to_body` 降级为非标题时，归属于它的 `demote_to_subtitle` 子项不再因父项非标题而被拒绝并遗留为孤立标题，而是与直接降级共用同一套独立印刷版面证据判定（有 `inset_title` 证据时保留引文题名样式与证据记录，无证据时降为普通正文，且均不挂无效 `subtitle_of`）；同步在提示词中明确该边界，对 `set_toc`、原始非标题、链式副标题及越界父引用仍保持严格拒绝。
+- **单调栈标题森林规范化（`engine/v050/local.py`、`engine/v050/export.py`）**：在本地初排、应用 `structure_overrides` 之后及实际渲染导出（含 `facsimiles` 替换标题场景）时，统一以单调栈规范化可见非空标题序列，保证首个标题必为 1 级、相邻层级不跳级且保持同级兄弟平级关系，避免卷首出现孤立二级标题或中间跳级导致 Pandoc 嵌套卷首书名节点失败与导航清单校验冲突。
+- **EPUB 卷首封装诊断与 Windows 文件锁异常链清理（`engine/epub_package.py`、`engine/v050/document.py`）**：`remove_generated_frontmatter_heading` 保持对未证明导航子节点的原子拒绝，并前置扫描 Pandoc AST，在首个一级标题之前发现更深层级标题时直接抛出清晰诊断信息；将 `directory_lock` 的 `fcntl`/`msvcrt` 导入移至模块顶层，使 `yield` 脱离 `except ImportError` 块，消除 Windows 报错时附带的无关 `ModuleNotFoundError: No module named 'fcntl'` 异常栈。
+
 ## [0.6.7] — 主引擎实时阶段进度日志与图形界面进度联动（2026-12-13）
 
 - **实时阶段进度输出到标准错误流（`stderr`）**：在 `engine/v060/__main__.py`、`engine/v060/runner.py`、`engine/v050/review.py` 与 `engine/v060/text_screen.py` 的核心阶段（MinerU 解析、确定性版面整理、全局目录规划、并发视觉复核、全书文本异常筛查、原图微裁片盲读双核验、Markdown/EPUB 导出）实时输出 `[stage]` 进度提示（含批次节流计数器），标准输出（`stdout`）仍严格保留为单行 `pdf_to_epub_result_v1` 协议 JSON，不破坏脚本与启动器解析。

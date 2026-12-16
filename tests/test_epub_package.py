@@ -61,3 +61,11 @@ class PackagingTests(unittest.TestCase):
                 before=epub.read_bytes()
                 with self.assertRaises(ValueError):remove_generated_frontmatter_heading(md,epub,'Synthetic')
                 self.assertEqual(epub.read_bytes(),before)
+
+    def test_frontmatter_subheading_before_first_h1_reports_clear_error_atomically(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            md,epub=self.build(pathlib.Path(tmp),'Front matter.\n\n## SUB\n\nBody.\n\n# ROOT\n\nEnd.')
+            before=epub.read_bytes()
+            with self.assertRaisesRegex(ValueError,'before the first level-1 heading'):
+                remove_generated_frontmatter_heading(md,epub,'Synthetic')
+            self.assertEqual(epub.read_bytes(),before)

@@ -296,7 +296,7 @@ def _headings(blocks, pages, operations, issues):
     raw_levels = sorted({b.get('level') for b in headings
                          if type(b.get('level')) is int and 1 <= b['level'] <= 6})
     compressed = {value: i + 1 for i, value in enumerate(raw_levels)}
-    previous = 0
+    stack = []
     for block in headings:
         text = block['text'].strip()
         old = block.get('level')
@@ -310,12 +310,15 @@ def _headings(blocks, pages, operations, issues):
             level = 1 + int(has_parts) + int(has_chapters)
         elif has_parts and re.match(r'^\d+[.．、]\s*\S', text):
             level = 2
-        if previous == 0:
-            level = 1
-        elif level > previous + 1:
-            level = previous + 1
-        block['level'] = min(6, max(1, level))
-        previous = block['level']
+        raw = min(6, max(1, level))
+        if text:
+            while stack and stack[-1][0] >= raw:
+                stack.pop()
+            level = min(6, stack[-1][1] + 1) if stack else 1
+            stack.append((raw, level))
+        else:
+            level = raw
+        block['level'] = level
         if old != block['level']:
             operations.append(dict(op='heading_level', source_id=block['source_id'], old=old,
                                    level=block['level'], reason='local explicit ordinal/parser hierarchy without skipped levels'))
@@ -324,6 +327,24 @@ def _headings(blocks, pages, operations, issues):
         candidates = [b for b in blocks if b['role'] == 'body'][:1]
         _issue(issues, 'missing_headings', candidates[0]['page'], candidates, 'medium',
                'No chapter headings found in parser or explicit contents matches.')
+
+
+def _normalize_heading_levels(blocks, operations, *, reason):
+    """Ensure rendered headings form a contiguous forest starting at level 1."""
+    stack = []
+    for block in blocks:
+        if block['role'] != 'heading' or block.get('omitted') or not block['text'].strip():
+            continue
+        old = block.get('level')
+        raw = old if type(old) is int and 1 <= old <= 6 else 1
+        while stack and stack[-1][0] >= raw:
+            stack.pop()
+        level = min(6, stack[-1][1] + 1) if stack else 1
+        stack.append((raw, level))
+        if old != level:
+            block['level'] = level
+            operations.append(dict(op='heading_level', source_id=block['source_id'], old=old,
+                                   level=level, reason=reason))
 
 
 def _marker(literal):
@@ -498,6 +519,11 @@ def prepare(document, structure_overrides=None):
             block['display_text'] = block['text']
         elif 'role' in change:
             block['display_text'] = reflow_text(block['text'])
+    if overrides:
+        _normalize_heading_levels(
+            blocks, operations,
+            reason='preserve contiguous heading hierarchy after structure overrides',
+        )
     _notes(pages, operations, issues)
     _join_boundaries(blocks, pages, operations, issues)
     for block in blocks:

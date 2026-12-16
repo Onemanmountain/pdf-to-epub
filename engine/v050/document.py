@@ -15,6 +15,12 @@ import subprocess
 import time
 import zipfile
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+    import msvcrt
+
 
 @contextmanager
 def directory_lock(folder, name=".review.lock"):
@@ -26,10 +32,7 @@ def directory_lock(folder, name=".review.lock"):
             stream.write(b"0")
             stream.flush()
         stream.seek(0)
-        try:
-            import fcntl
-        except ImportError:
-            import msvcrt
+        if fcntl is None:
             msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
             try:
                 yield

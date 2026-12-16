@@ -86,6 +86,26 @@ class ExportTests(unittest.TestCase):
             for exact in ['secret: retained-word', '&copy;', '&amp;', '~~~', '% literal title', '::: literal div']:
                 self.assertIn(exact, visible)
 
+    def test_leading_or_skipped_subheading_levels_normalize_into_verified_epub(self):
+        blocks = [
+            dict(source_id="0" * 64, page=0, order=0, kind="text", text="版权页与出版说明。", bbox=[.1,.1,.8,.2], role="body"),
+            dict(source_id="1" * 64, page=0, order=1, kind="paragraph_title", text="卷首导语甲", bbox=[.1,.25,.8,.3], role="heading", level=2),
+            dict(source_id="2" * 64, page=0, order=2, kind="paragraph_title", text="卷首导语乙", bbox=[.1,.35,.8,.4], role="heading", level=2),
+            dict(source_id="3" * 64, page=1, order=0, kind="paragraph_title", text="第一章", bbox=[.1,.1,.8,.2], role="heading", level=1),
+            dict(source_id="4" * 64, page=1, order=1, kind="paragraph_title", text="跳级子节", bbox=[.1,.25,.8,.3], role="heading", level=3),
+            dict(source_id="5" * 64, page=1, order=2, kind="text", text="正文内容。", bbox=[.1,.35,.8,.5], role="body"),
+        ]
+        document = dict(blocks=copy.deepcopy(blocks), input_digest="fixed", assets_root=".", input_hashes={"assets": {}})
+        prepared = dict(blocks=blocks)
+        with tempfile.TemporaryDirectory() as tmp:
+            result = export_book(document, prepared, tmp, title="测试书名")
+            self.assertTrue(result["package_verified"])
+            self.assertEqual(result["navigation_count"], 4)
+            md = Path(result["markdown"]).read_text(encoding="utf-8")
+            self.assertIn("# 卷首导语甲", md)
+            self.assertIn("# 卷首导语乙", md)
+            self.assertIn("## 跳级子节", md)
+
 
 if __name__ == "__main__":
     unittest.main()

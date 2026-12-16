@@ -35,6 +35,17 @@ except OSError:
             self.assertEqual(released.returncode, 0, released.stderr)
             self.assertEqual(released.stdout.strip(), "acquired")
 
+    def test_directory_lock_does_not_chain_import_error_on_inner_exception(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            caught = None
+            try:
+                with directory_lock(tmp, ".job.lock"):
+                    raise RuntimeError("inner failure")
+            except RuntimeError as exc:
+                caught = exc
+            self.assertIsNotNone(caught)
+            self.assertIsNone(caught.__context__)
+
     def test_concurrent_ingest_cannot_start_another_mineru_process(self):
         script = '''
 import sys

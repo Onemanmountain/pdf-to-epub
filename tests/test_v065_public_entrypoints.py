@@ -288,7 +288,7 @@ class PublicEntrypointTests(unittest.TestCase):
             self.assertEqual(completed.returncode, 0, completed.stderr)
             summary = json.loads(completed.stdout.strip())
             self.assertEqual(summary['schema'], 'pdf_to_epub_result_v1')
-            self.assertEqual(summary['version'], '0.6.7')
+            self.assertEqual(summary['version'], '0.6.8')
             self.assertNotIn('[stage]', completed.stdout)
             self.assertIn('[stage] 确定性版面整理', completed.stderr)
             self.assertIn('[stage] 正在导出 Markdown', completed.stderr)

@@ -108,6 +108,7 @@ def render_book(document, prepared, *, facsimiles=None):
     fragments, notes, ledger, navigation = [], [], [], []
     by_id = {b['source_id']: b for b in blocks}
     prefix_rows = {}
+    heading_stack = []
     cursor = 0
     previous_body = False
     after_facsimile = False
@@ -180,6 +181,11 @@ def render_book(document, prepared, *, facsimiles=None):
             level = block.get("level") or 1
             if type(level) is not int or not 1 <= level <= 6:
                 raise ValueError("invalid heading level")
+            while heading_stack and heading_stack[-1][0] >= level:
+                heading_stack.pop()
+            rendered_level = min(6, heading_stack[-1][1] + 1) if heading_stack else 1
+            heading_stack.append((level, rendered_level))
+            level = rendered_level
             title = " ".join(text.splitlines()).strip()
             prefix = by_id.get(block.get('heading_prefix_source_id'))
             prefix_row = prefix_rows.pop(prefix['source_id'], None) if prefix else None

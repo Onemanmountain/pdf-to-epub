@@ -231,6 +231,31 @@ class LocalPreparationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             prepare(document(block('same'), block('same', 1)))
 
+    def test_heading_hierarchy_stays_contiguous_and_preserves_siblings_after_overrides(self):
+        rows = [
+            block('cover', 0, 0, 'paragraph_title', '书名', level=1),
+            block('h2a', 1, 0, 'paragraph_title', '导读甲', level=2),
+            block('h2b', 2, 0, 'paragraph_title', '导读乙', level=2),
+            block('h3b', 2, 1, 'paragraph_title', '导读乙小节', level=3),
+            block('ch1', 3, 0, 'paragraph_title', '第一章 正文', level=1),
+            block('s3a', 3, 1, 'paragraph_title', '跳级小节甲', level=3),
+            block('s3b', 3, 2, 'paragraph_title', '跳级小节乙', level=3),
+            block('s4b', 3, 3, 'paragraph_title', '跳级子节', level=4),
+            block('s2c', 3, 4, 'paragraph_title', '常规小节丙', level=2),
+        ]
+        result = prepare(document(*rows, page_count=4), structure_overrides={
+            'cover': dict(role='body', level=None),
+            's3a': dict(role='heading', level=3),
+            's3b': dict(role='heading', level=3),
+            's4b': dict(role='heading', level=4),
+            's2c': dict(role='heading', level=2),
+        })
+        levels = [(b['source_id'], b['level']) for b in result['blocks'] if b['role'] == 'heading']
+        self.assertEqual(levels, [
+            ('h2a', 1), ('h2b', 1), ('h3b', 2),
+            ('ch1', 1), ('s3a', 2), ('s3b', 2), ('s4b', 3), ('s2c', 2),
+        ])
+
 
 if __name__ == '__main__':
     unittest.main()
