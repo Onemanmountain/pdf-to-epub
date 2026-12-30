@@ -1,5 +1,7 @@
 # pdf-to-epub
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
+
 将扫描版中文 PDF（Portable Document Format，便携式文档格式）转换为结构清晰、适合电子墨水屏与移动端阅读的重排 Markdown 与 EPUB（Electronic Publication，电子出版物）。**当前日常统一入口为 `python -m engine`（v0.6.8）**，命令行、Gradio 图形界面（`gui.py`）与 PowerShell 启动器（`scripts\pdf-to-epub.ps1`）共用同一执行引擎。
 
 系统以“MinerU 初稿 + 确定性版面整理 + 视觉大模型原图核验”为主线，支持**本机 Ollama 零费用后端**与**标准 OpenAI 兼容接口（`openai_compat`）**两种平级后端；所有正文文字修订均须对照原 PDF 图像确认，纯文本大模型仅用于全书目录规划与异常定位筛查，不凭语义猜测直接修改正文文字。
@@ -121,4 +123,4 @@ python -m engine --input "D:\Books\parsed-book" --title "书名" --review offlin
 - 离线单元测试：在已安装依赖的 Python 环境下运行 `python -B -X utf8 -m unittest discover -s tests -p "test_*.py"`（离线测试集不发起外部收费请求）。
 - 版权与隐私约定：仓库配置 `.gitignore` 严格排除任何扫描 PDF、电子书成品、转换运行目录（`runs/`）以及包含私有凭证的配置文件（`review_config.local.json`、`config.local.yaml`）。
 
-MIT © 2026 Onemanmountain
+[MIT + No Capture License (MITNC-1.1)](LICENSE)（`LicenseRef-MITNC-1.1`，源码可用许可） © 2026 Onemanmountain
